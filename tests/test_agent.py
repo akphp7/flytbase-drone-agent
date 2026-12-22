@@ -738,3 +738,67 @@ def test_daily_cap_and_size_limit(live, monkeypatch):
     capped = client.post("/api/runs", data={"start_at": "2026-12-22T14:00:00", "zone": "gate"},
                          files={"files[]": ("a.png", b"x", "image/png")})
     assert capped.status_code == 429
+
+
+# ---------------------------------------------------------- simulated dispatch
+
+def dispatch_events(client, run_id):
+    text = client.get(f"/api/runs/{run_id}/events").text
+    return [json.loads(block.split("data: ", 1)[1]) for block in text.split("\n\n") if "event: dispatch\n" in block]
+
+
+def test_dispatch_marks_and_acknowledges_the_alert(server):
+    run = play(server, "perimeter_breach")
+    first, second = alerts_of(server, run.id)[:2]
+    assert (first["dispatched"], first["dispatched_at"], first["dispatch"]) == (False, None, None)
+
+    response = server.post(f"/api/alerts/{first['id']}/dispatch")  # the body is optional
+    assert response.status_code == 200, response.text
+    body = response.json()
+    record = body["dispatch"]
+    assert body["ok"] is True
+    assert record == {"alert_id": first["id"], "operator": "Autonomous Console",
+                      "dispatched_at": record["dispatched_at"], "action": first["action"],
+                      "zone": first["zone"], "rule": first["rule"], "severity": first["severity"]}
+    assert datetime.fromisoformat(record["dispatched_at"]).utcoffset().total_seconds() == 0
+
+    listed = {a["id"]: a for a in alerts_of(server, run.id)}
+    assert listed[first["id"]]["dispatched"] is True and listed[first["id"]]["acknowledged"] is True
+    assert listed[first["id"]]["dispatched_at"] == record["dispatched_at"]
+    assert listed[second["id"]]["dispatched"] is False and listed[second["id"]]["acknowledged"] is False
+
+    again = server.post(f"/api/alerts/{first['id']}/dispatch", json={"operator": "Someone else"})
+    assert again.json()["dispatch"] == record  # the first dispatch stays on record
+    other = server.post(f"/api/alerts/{second['id']}/dispatch", json={"operator": "Night desk"})
+    assert other.json()["dispatch"]["operator"] == "Night desk"
+    assert dispatch_events(server, run.id) == []  # the run had finished, so its channel was not active
+
+
+def test_dispatch_errors(server):
+    assert server.post("/api/alerts/999999/dispatch").status_code == 404
+    assert server.post("/api/alerts/999999/dispatch", json={"operator": "x"}).status_code == 404
+    for operator in ("", "x" * 81, 5):
+        assert server.post("/api/alerts/1/dispatch", json={"operator": operator}).status_code == 422, operator
+
+
+def test_dispatch_streams_on_the_active_run_and_survives_escalation(server):
+    response = server.post("/api/runs", data={"scenario_id": "night_loiter", "pace_ms": "3000"})
+    run_id = response.json()["run_id"]
+    for _ in range(100):
+        if found := alerts_of(server, run_id):
+            break
+        time.sleep(0.05)
+    [alert] = found
+    assert alert["severity"] == "medium"  # dispatched before the loitering escalation
+    record = server.post(f"/api/alerts/{alert['id']}/dispatch").json()["dispatch"]
+    server.post(f"/api/alerts/{alert['id']}/dispatch")  # a repeat emits nothing
+    assert server.post(f"/api/runs/{run_id}/finish").status_code == 202
+    assert wait_done(server, run_id)["status"] == "done"
+
+    assert dispatch_events(server, run_id) == [{
+        "type": "dispatch", "alert_id": alert["id"], "zone": "Main Gate",
+        "action": alert["action"], "dispatched_at": record["dispatched_at"]}]
+    [escalated] = alerts_of(server, run_id)
+    assert (escalated["severity"], escalated["acknowledged"], escalated["dispatched"]) == ("high", False, True)
+    assert escalated["action"]["altitude_m"] == 15
+    assert escalated["dispatch"] == record and record["action"]["altitude_m"] == 25  # what was actually sent

@@ -45,6 +45,7 @@ streams: OrderedDict[str, Stream] = OrderedDict()
 @asynccontextmanager
 async def lifespan(_app):
     db.init_db()
+    agent.clear_dispatches()  # alert ids belong to this database
     with db.connect() as conn:  # runs cut off by a restart will never finish
         conn.execute("UPDATE runs SET status='failed' WHERE status IN('queued','processing')")
     yield
@@ -244,7 +245,8 @@ async def run_events(run_id: str, request: Request):
                 event = stream.events[sent]
                 sent += 1
                 idle = 0.0
-                yield f"id: {sent}\nevent: {event['event']}\ndata: {json.dumps(event)}\n\n"
+                name = event.get("event") or event["type"]  # dispatch events are flat and carry `type`
+                yield f"id: {sent}\nevent: {name}\ndata: {json.dumps(event)}\n\n"
             if finished or await request.is_disconnected():
                 return
             await asyncio.sleep(0.1)
@@ -294,8 +296,10 @@ def get_image(frame_id: int):
 
 
 def _alert_json(row):
+    dispatch = agent.get_dispatch(row["id"])
     return {**dict(row), "action": json.loads(row["action"]), "acknowledged": bool(row["acknowledged"]),
-            "image_url": f"/api/frames/{row['frame_id']}/image"}
+            "dispatched": dispatch is not None, "dispatched_at": dispatch and dispatch["dispatched_at"],
+            "dispatch": dispatch, "image_url": f"/api/frames/{row['frame_id']}/image"}
 
 
 @app.get("/api/alerts")
@@ -317,6 +321,24 @@ def ack_alert(alert_id: int):
     if row is None:
         raise HTTPException(404, "unknown alert")
     return _alert_json(row)
+
+
+class DispatchOrder(BaseModel):
+    operator: str = Field("Autonomous Console", min_length=1, max_length=80)
+
+
+@app.post("/api/alerts/{alert_id}/dispatch")
+def dispatch_alert(alert_id: int, order: DispatchOrder | None = None):
+    """Simulated: records the response and acknowledges the alert. No flight command is sent."""
+    result = agent.dispatch_alert(alert_id, (order or DispatchOrder()).operator)
+    if result is None:
+        raise HTTPException(404, "unknown alert")
+    run_id, record, is_new = result
+    stream = streams.get(run_id)
+    if is_new and stream and not stream.done:
+        stream.events.append({"type": "dispatch", **{k: record[k] for k in
+                              ("alert_id", "zone", "action", "dispatched_at")}})
+    return {"ok": True, "dispatch": record}
 
 
 class Question(BaseModel):

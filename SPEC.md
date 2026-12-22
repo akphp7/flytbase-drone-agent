@@ -192,6 +192,14 @@ Embeddings: `gemini-embedding-001`, 768 dimensions, L2-normalized. SSE events fo
 }
 ```
 
+A simulated dispatch adds one more SSE event, named `dispatch`. It is a flat object outside the schema above:
+
+```json
+{"type": "dispatch", "alert_id": 7, "zone": "Main Gate",
+ "action": {"command": "hover", "zone": "Main Gate", "altitude_m": 15, "spotlight": true},
+ "dispatched_at": "2026-12-22T09:30:00.000+00:00"}
+```
+
 ## 3. Files
 
 ```text
@@ -206,22 +214,27 @@ requirements.txt
 
 ## 4. Endpoints
 
-| Method | Path                     | Purpose                                                                                        |
-| ------ | ------------------------ | ---------------------------------------------------------------------------------------------- |
-| GET    | `/`                      | Dashboard                                                                                      |
-| GET    | `/healthz`               | Health, live-mode availability                                                                 |
-| GET    | `/api/scenarios`         | Built-in scenarios                                                                             |
-| POST   | `/api/runs`              | Multipart: `scenario_id` + optional `pace_ms`, or `files[]` + `start_at` + `zone`; returns 202 |
-| GET    | `/api/runs/{id}`         | Status, summary, `pace_ms`, entities                                                           |
-| GET    | `/api/runs/{id}/events`  | SSE stream                                                                                     |
-| POST   | `/api/runs/{id}/finish`  | Stop pacing and process the remaining frames at once; returns 202                              |
-| GET    | `/api/frames`            | `run_id`, `q`, `object`, `zone`, `from`, `to`                                                  |
-| GET    | `/api/frames/{id}/image` | Keyframe                                                                                       |
-| GET    | `/api/alerts`            | `run_id`, `severity`                                                                           |
-| POST   | `/api/alerts/{id}/ack`   | Acknowledge                                                                                    |
-| POST   | `/api/ask`               | `{run_id, question}` → `{answer, citations[]}`                                                 |
-| GET    | `/api/policies`          | `{policy, defaults, bounds, custom}`                                                           |
-| POST   | `/api/policies`          | Partial policy update, or `{"reset": true}`; same response as GET                              |
+| Method | Path                        | Purpose                                                                                        |
+| ------ | --------------------------- | ---------------------------------------------------------------------------------------------- |
+| GET    | `/`                         | Dashboard                                                                                      |
+| GET    | `/healthz`                  | Health, live-mode availability                                                                 |
+| GET    | `/api/scenarios`            | Built-in scenarios                                                                             |
+| POST   | `/api/runs`                 | Multipart: `scenario_id` + optional `pace_ms`, or `files[]` + `start_at` + `zone`; returns 202 |
+| GET    | `/api/runs/{id}`            | Status, summary, `pace_ms`, entities                                                           |
+| GET    | `/api/runs/{id}/events`     | SSE stream                                                                                     |
+| POST   | `/api/runs/{id}/finish`     | Stop pacing and process the remaining frames at once; returns 202                              |
+| GET    | `/api/frames`               | `run_id`, `q`, `object`, `zone`, `from`, `to`                                                  |
+| GET    | `/api/frames/{id}/image`    | Keyframe                                                                                       |
+| GET    | `/api/alerts`               | `run_id`, `severity`                                                                           |
+| POST   | `/api/alerts/{id}/ack`      | Acknowledge                                                                                    |
+| POST   | `/api/alerts/{id}/dispatch` | Simulated drone dispatch; optional `{operator}`                                                |
+| POST   | `/api/ask`                  | `{run_id, question}` → `{answer, citations[]}`                                                 |
+| GET    | `/api/policies`             | `{policy, defaults, bounds, custom}`                                                           |
+| POST   | `/api/policies`             | Partial policy update, or `{"reset": true}`; same response as GET                              |
+
+**Simulated dispatch.** `POST /api/alerts/{id}/dispatch` takes an optional body `{"operator": "Autonomous Console"}` (1–80 characters; that name is the default). No flight command is sent. It records the alert's recommended action, acknowledges the alert and returns `{"ok": true, "dispatch": {alert_id, operator, dispatched_at, action, zone, rule, severity}}`, with `dispatched_at` in UTC ISO 8601. An unknown alert returns 404. An alert is dispatched once: a repeat returns the first record. If the alert escalates afterwards, it becomes unacknowledged again but keeps that record. The `dispatch` event is emitted only while the run's stream is active. Records are held in memory, not in the schema, so a restart forgets them while `acknowledged` persists. Every alert in `GET /api/alerts` (and in the ack response) carries `dispatched`, `dispatched_at` (null until dispatched) and `dispatch` (the record, or null).
+
+**Command center.** Each alert card has "Dispatch Drone", which becomes a "Dispatched ✓" badge. The radar card shows a banner for the latest dispatch and rings its zone; "Stand Down" clears the banner in that browser only and keeps the record. "Export Incident Report", enabled whenever a run is loaded, downloads `flytbase-incident-report-{run_id}.md`, built in the browser: run ID and mode, patrol summary, the policy active at export time, a timestamped alert table (severity, zone, dwell and visits, recommended action, dispatch and ack status) and the keyframe log.
 
 **Paced playback.** `pace_ms` (default 0, clamped to 0–3000) applies to replay runs only: that many milliseconds pass between one frame's events and the next, replacing the default replay delay (`REPLAY_DELAY_S`, 0.3 s), which still applies at 0. It is held in memory, not in the schema, so it reads 0 for uploads and once the server no longer holds the run's stream.
 

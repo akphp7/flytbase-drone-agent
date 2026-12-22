@@ -102,6 +102,46 @@ def update_policy(update):
     return dict(merged)
 
 
+# ----------------------------------------------------------- simulated dispatch
+
+# Held in memory so the `alerts` schema stays as specified: a restart forgets every dispatch.
+# No flight command is ever sent.
+_dispatches = {}  # alert_id -> record, never mutated once stored
+
+
+def get_dispatch(alert_id):
+    record = _dispatches.get(alert_id)
+    return dict(record) if record else None
+
+
+def clear_dispatches():
+    _dispatches.clear()
+
+
+def dispatch_alert(alert_id, operator):
+    """Record a simulated dispatch of the alert's recommended action and acknowledge the alert.
+
+    An alert is dispatched once: a repeat returns the first record, so the audit time never moves.
+    Returns (run_id, record, is_new), or None for an unknown alert.
+    """
+    # The memory lock keeps ingestion from escalating the alert between the read and the write.
+    with _memory_lock, db.connect() as conn:
+        row = conn.execute("SELECT * FROM alerts WHERE id=?", (alert_id,)).fetchone()
+        if row is None:
+            return None
+        conn.execute("UPDATE alerts SET acknowledged=1 WHERE id=?", (alert_id,))
+        record = _dispatches.get(alert_id)
+        is_new = record is None
+        if is_new:
+            record = _dispatches[alert_id] = {
+                "alert_id": alert_id, "operator": operator,
+                "dispatched_at": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                "action": json.loads(row["action"]),
+                "zone": row["zone"], "rule": row["rule"], "severity": row["severity"],
+            }
+    return row["run_id"], dict(record), is_new
+
+
 # -------------------------------------------------------------------- scenarios
 
 @functools.lru_cache(maxsize=1)
