@@ -141,6 +141,8 @@ const RULES = { after_hours: 'After-hours presence', loitering: 'Loitering', rep
 const COMMANDS = { hover: 'Hover', track: 'Track', capture_plate: 'Capture plate' };
 const OBJECT_ICONS = { person: 'user', car: 'car', truck: 'truck', van: 'bus', animal: 'paw-print', package: 'package', other: 'box' };
 const MAX_UPLOAD = 50 * 1024 * 1024;
+const FINISHED = ['done', 'failed', 'interrupted'];
+const STATUS_TONE = { done: 'text-emerald-400', failed: 'text-rose-400' };  // anything else is amber
 
 const BOX_COLORS = { alerted: '#fb7185', person: '#fbbf24', other: '#34d399' };  // rose, amber, emerald 400
 const durationText = seconds => {
@@ -215,7 +217,7 @@ function commandCenter() {
     policy: null, policyDefaults: null, policyBounds: {}, policyCustom: false,
     policyForm: null, policyBusy: false, policyError: '', policyNote: '',
     health: null, offline: false,
-    scenarios: [], suggested: [],
+    scenarios: [], suggested: [], history: [], hydrated: false,
     run: null, launching: null, notice: '',
     paced: false, skipping: false, pulsing: {},
     frames: [], allFrames: [], live: {}, latest: null, heading: 0, trail: [],
@@ -233,7 +235,7 @@ function commandCenter() {
       this.pollHealth();
       this.loadPolicy();
       // The policy is server-wide, so another tab or a restart can change it.
-      setInterval(() => { this.pollHealth(); this.loadPolicy(); }, 15000);
+      setInterval(() => { this.pollHealth(); this.loadPolicy(); this.loadHistory(); }, 15000);
       try {
         const data = await api('/api/scenarios');
         this.scenarios = data.scenarios;
@@ -241,8 +243,57 @@ function commandCenter() {
       } catch (error) {
         this.toast(`Could not load scenarios: ${error.message}`);
       }
+      await this.loadHistory();
+      if (this.run || this.launching) return;  // the operator was quicker than the page
       const saved = /^#run=([0-9a-f]{32})$/.exec(location.hash);
       if (saved) this.attach(saved[1]);
+      else this.attachLatest();
+    },
+
+    // ---------------------------------------------------------------- run history
+
+    async loadHistory() {
+      try {
+        const { runs } = await api('/api/runs');
+        // Only replaced on a change, so an open menu is not redrawn under the pointer.
+        if (JSON.stringify(runs) !== JSON.stringify(this.history)) this.history = runs;
+      } catch { /* the health LED reports an unreachable backend */ }
+    },
+
+    attachLatest() {
+      const latest = this.history.find(r => r.status === 'done');
+      if (latest) this.openRun(latest);
+    },
+
+    openRun(entry) {
+      if (this.launching || entry.id === this.run?.id) return;
+      this.attach(entry.id, { mode: entry.mode, status: entry.status, source: entry.source, pace_ms: entry.pace_ms });
+    },
+
+    runTitle(entry) {
+      return entry.mode === 'replay' ? SCENARIO_UI[entry.source]?.short || entry.source : entry.source;
+    },
+    runWhen(entry) {
+      return new Date(entry.started_at).toLocaleString(undefined,
+        { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
+    },
+    statusTone(status) { return STATUS_TONE[status] || 'text-amber-400'; },
+
+    // A past patrol's track comes from SQLite: its event stream may be gone.
+    hydrate() {
+      const track = this.run?.telemetry;
+      if (this.streamedCount || !track?.length) return;
+      const frames = track.map(t => ({ telemetry: t, zone: t.zone, ts: t.ts, objects: [] }));
+      this.trail = frames.map(f => this.position(f)).map(p => `${p.x.toFixed(1)},${p.y.toFixed(1)}`);
+      this.latest = frames[frames.length - 1];
+      this.heading = this.latest.telemetry.heading;
+      this.hydrated = true;
+    },
+
+    telemetryFor(frame) {
+      if (!frame) return null;
+      return this.live[frame.id]?.telemetry
+        || this.run?.telemetry?.find(t => Date.parse(t.ts) === Date.parse(frame.ts)) || null;
     },
 
     async pollHealth() {
@@ -407,7 +458,7 @@ function commandCenter() {
         messages: [], question: '', asking: false, inspectorId: null, highlightId: null,
         frameDetail: null, detailError: '', imageFrameId: null,
         severity: 'all', showLog: false, searching: false, skipping: false, pulsing: {},
-        acking: {}, dispatching: {}, stoodDownAt: '', exporting: false,
+        acking: {}, dispatching: {}, stoodDownAt: '', exporting: false, hydrated: false,
         filters: { q: '', object: '', zone: '', from: '', to: '' },
       });
     },
@@ -423,16 +474,20 @@ function commandCenter() {
         const run = await api(`/api/runs/${id}`);
         if (mine !== token) return;
         this.run = run;
+        if (FINISHED.includes(run.status)) this.hydrate();
       } catch (error) {
         if (mine !== token) return;
         if (error.status === 404) {
           this.reset();
           history.replaceState(null, '', location.pathname);
           this.toast('That run no longer exists on the server.');
+          await this.loadHistory();
+          if (!this.run && !this.launching) this.attachLatest();
           return;
         }
         this.toast(error.message);
       }
+      this.loadHistory();
       this.connect(id, mine);
       pollTimer = setInterval(() => this.syncRun(mine), 1500);
       this.scheduleRefresh(mine);
@@ -453,6 +508,9 @@ function commandCenter() {
 
     onFrame(event, mine) {
       if (this.live[event.frame_id]) return;
+      if (this.hydrated) {  // the stream is still held, so replay the track from its start
+        Object.assign(this, { hydrated: false, trail: [], heading: 0 });
+      }
       this.live[event.frame_id] = { ...event.data, ts: event.ts, zone: event.zone };
       const telemetry = event.data.telemetry;
       const turn = ((telemetry.heading - this.heading) % 360 + 540) % 360 - 180;
@@ -468,11 +526,13 @@ function commandCenter() {
       try {
         const run = await api(`/api/runs/${this.run.id}`);
         if (mine !== token) return;
-        const finished = run.status === 'done' || run.status === 'failed';
+        const finished = FINISHED.includes(run.status);
         const wasRunning = this.running;
         this.run = run;
         if (finished) {
           clearInterval(pollTimer);
+          if (wasRunning) this.loadHistory();
+          if (run.status === 'interrupted') this.hydrate();
           // Leave an open stream alone until the server ends it, so no late event is lost.
           if (source && source.readyState !== EventSource.OPEN) source.close();
           if (wasRunning || !this.allFrames.length) {
@@ -653,7 +713,9 @@ function commandCenter() {
       const entities = new Map(run.entities.map(e => [e.id, e]));
       const number = new Map(frames.map((f, i) => [f.id, i + 1]));
       const count = severity => alerts.filter(a => a.severity === severity).length;
-      const finished = run.status === 'done' || run.status === 'failed';
+      const finished = FINISHED.includes(run.status);
+      const partial = run.status === 'interrupted' ? ' (PARTIAL REPORT: a server restart interrupted the patrol)'
+        : finished ? '' : ' (PARTIAL REPORT: the patrol was still being processed)';
       const policyRows = [
         ['After-hours curfew', 'after_hours_start', 'after_hours_end'],
         ['Night loitering (s)', 'night_loiter_s'], ['Day loitering (s)', 'day_loiter_s'],
@@ -680,7 +742,7 @@ function commandCenter() {
         `- **Run ID:** \`${run.id}\``,
         `- **Mode:** ${run.mode.toUpperCase()}${run.mode === 'replay' ? ' (recorded vision-model outputs)' : ''}`,
         `- **Source:** ${mdText(run.source)}`,
-        `- **Run status:** ${run.status}${finished ? '' : ' (PARTIAL REPORT: the patrol was still being processed)'}`,
+        `- **Run status:** ${run.status}${partial}`,
         `- **Run started:** ${run.started_at}`,
         `- **Report generated:** ${new Date().toISOString()}`,
         '',
@@ -1068,13 +1130,45 @@ function commandCenter() {
         </span>
         <span class="text-slate-500" x-text="run.id.slice(0, 8)" :title="run.id"></span>
         <span class="text-slate-300"><span x-text="received"></span><span class="text-slate-600" x-show="expected" x-text="'/' + expected"></span> fr</span>
-        <span class="uppercase" :class="run.status === 'done' ? 'text-emerald-400' : run.status === 'failed' ? 'text-rose-400' : 'text-amber-400'" x-text="run.status"></span>
+        <span class="uppercase" :class="statusTone(run.status)" x-text="run.status"></span>
       </div>
     </template>
   </div>
 
+  <!-- run history -->
+  <div class="ml-auto shrink-0 sm:relative" x-data="{ open: false }"
+       @click.outside="open = false" @keydown.escape.window="open = false">
+    <button type="button" @click="open = !open; if (open) loadHistory()" :aria-expanded="open" aria-controls="history-menu"
+            data-testid="history-toggle" title="Patrols and uploads from the last 7 days" aria-label="History (7d)"
+            class="h-8 flex items-center gap-1.5 px-2.5 rounded-lg border hair bg-panel text-[12px] font-medium text-slate-300 hover:text-white hover:border-sky-400/40 transition-all duration-200">
+      <span class="w-3.5 h-3.5 shrink-0" x-icon="'history'"></span>
+      <span class="whitespace-nowrap"><span class="hidden min-[560px]:inline lg:hidden xl:inline">History </span>(7d)</span>
+      <span class="w-3.5 h-3.5 shrink-0 text-slate-500 hidden sm:block" x-icon="'chevron-down'"></span>
+    </button>
+    <div id="history-menu" x-show="open" x-transition.opacity data-testid="history-menu"
+         class="absolute left-3 right-3 top-full z-40 sm:left-auto sm:right-0 sm:mt-2 sm:w-[22rem] panel !bg-obsidian p-1.5 shadow-2xl max-h-[70vh] overflow-y-auto scroll">
+      <p x-show="!history.length" class="p-2 text-[12px] text-slate-500">No runs in the last 7 days.</p>
+      <template x-for="r in history" :key="r.id">
+        <button type="button" @click="open = false; openRun(r)" :disabled="launching !== null" data-testid="history-item" :data-run="r.id"
+                :aria-current="run?.id === r.id ? 'true' : 'false'"
+                class="w-full flex items-start gap-2.5 p-2 rounded-lg text-left transition-all duration-200"
+                :class="run?.id === r.id ? 'bg-sky-400/10 text-sky-200' : 'text-slate-300 hover:bg-sky-400/5 hover:text-white'">
+          <span class="w-4 h-4 mt-0.5 shrink-0 text-sky-400" x-icon="r.mode === 'live' ? 'upload' : SCENARIO_UI[r.source]?.icon || 'radio'"></span>
+          <span class="flex-1 min-w-0">
+            <span class="block text-[12px] font-medium truncate" x-text="runTitle(r)"></span>
+            <span class="block text-[11px] text-slate-500 font-mono" x-text="`${runWhen(r)} · ${r.mode.toUpperCase()} · ${r.id.slice(0, 8)}`"></span>
+          </span>
+          <span class="shrink-0 text-right text-[11px] font-mono">
+            <span class="block uppercase" :class="statusTone(r.status)" x-text="r.status"></span>
+            <span class="block text-slate-500" x-text="`${r.alert_count} alert${r.alert_count === 1 ? '' : 's'}`"></span>
+          </span>
+        </button>
+      </template>
+    </div>
+  </div>
+
   <!-- mission launcher -->
-  <nav class="ml-auto min-w-0 sm:relative" aria-label="Mission launcher" x-data="{ open: false }"
+  <nav class="min-w-0 sm:relative" aria-label="Mission launcher" x-data="{ open: false }"
        @click.outside="open = false" @keydown.escape.window="open = false">
     <button type="button" @click="open = !open" :aria-expanded="open" aria-controls="mission-menu" data-testid="mission-toggle"
             class="max-w-full h-8 flex items-center gap-1.5 px-2.5 rounded-lg border text-[12px] font-medium transition-all duration-200"
@@ -1240,6 +1334,8 @@ function commandCenter() {
         </div>
         <p x-show="!run" class="mt-2 text-[12px] text-slate-500">Launch a mission to get a one-sentence patrol summary.</p>
         <p x-show="run?.status === 'failed'" class="mt-2 text-[12px] text-rose-300">This run failed before a usable summary was produced.</p>
+        <p x-show="run?.status === 'interrupted'" class="mt-2 text-[12px] text-amber-300" data-testid="interrupted-note"
+           x-text="run?.summary || 'Interrupted by a server restart; results are partial.'"></p>
       </div>
     </div>
   </section>
@@ -1731,16 +1827,16 @@ function commandCenter() {
         <div class="p-3 lg:border-l hair space-y-4">
           <div>
             <h3 class="label">Telemetry snapshot</h3>
-            <template x-if="live[inspected?.id]">
+            <template x-if="telemetryFor(inspected)">
               <dl class="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 text-[12px] font-mono">
-                <dt class="text-slate-500">Latitude</dt><dd class="text-right" x-text="live[inspected?.id]?.telemetry.lat.toFixed(5)"></dd>
-                <dt class="text-slate-500">Longitude</dt><dd class="text-right" x-text="live[inspected?.id]?.telemetry.lon.toFixed(5)"></dd>
-                <dt class="text-slate-500">Altitude</dt><dd class="text-right" x-text="live[inspected?.id]?.telemetry.alt_m.toFixed(1) + ' m'"></dd>
-                <dt class="text-slate-500">Heading</dt><dd class="text-right" x-text="live[inspected?.id]?.telemetry.heading.toFixed(0) + '°'"></dd>
-                <dt class="text-slate-500">Battery</dt><dd class="text-right" x-text="live[inspected?.id]?.telemetry.battery.toFixed(1) + ' %'"></dd>
+                <dt class="text-slate-500">Latitude</dt><dd class="text-right" x-text="telemetryFor(inspected)?.lat.toFixed(5)"></dd>
+                <dt class="text-slate-500">Longitude</dt><dd class="text-right" x-text="telemetryFor(inspected)?.lon.toFixed(5)"></dd>
+                <dt class="text-slate-500">Altitude</dt><dd class="text-right" x-text="telemetryFor(inspected)?.alt_m.toFixed(1) + ' m'"></dd>
+                <dt class="text-slate-500">Heading</dt><dd class="text-right" x-text="telemetryFor(inspected)?.heading.toFixed(0) + '°'"></dd>
+                <dt class="text-slate-500">Battery</dt><dd class="text-right" x-text="telemetryFor(inspected)?.battery.toFixed(1) + ' %'"></dd>
               </dl>
             </template>
-            <p x-show="!live[inspected?.id]" class="mt-2 text-[12px] text-slate-500">Telemetry is only available while the server still holds this run's event stream.</p>
+            <p x-show="!telemetryFor(inspected)" class="mt-2 text-[12px] text-slate-500">No telemetry is recorded for this frame.</p>
           </div>
           <div data-testid="entity-trail">
             <h3 class="label">Entity Cross-Frame Trail</h3>

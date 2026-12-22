@@ -7,11 +7,13 @@ import re
 import sqlite3
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import numpy as np
 
 EMBED_DIM = 768
+RETENTION_DAYS = 7
+DATA_DIR = "/data"  # where hosts mount a persistent volume
 RRF_K = 60
 VECTOR_TOP_K = 10
 
@@ -55,11 +57,27 @@ CREATE TRIGGER IF NOT EXISTS frames_ai AFTER INSERT ON frames BEGIN
   INSERT INTO frames_fts(rowid,caption,objects_text,zone)
   VALUES(new.id,new.caption,new.objects_text,new.zone);
 END; -- frames are append-only
+CREATE TRIGGER IF NOT EXISTS frames_ad AFTER DELETE ON frames BEGIN
+  INSERT INTO frames_fts(frames_fts,rowid,caption,objects_text,zone)
+  VALUES('delete',old.id,old.caption,old.objects_text,old.zone);
+END; -- only retention deletes frames
+CREATE TABLE IF NOT EXISTS app_policies(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS alert_dispatches(
+  alert_id INTEGER PRIMARY KEY REFERENCES alerts(id), operator TEXT NOT NULL, dispatched_at TEXT NOT NULL,
+  action TEXT NOT NULL, zone TEXT NOT NULL, rule TEXT NOT NULL, severity TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS run_options(run_id TEXT PRIMARY KEY REFERENCES runs(id), pace_ms INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS live_quota(day TEXT PRIMARY KEY, used INTEGER NOT NULL);
 """
 
 
 def db_path():
-    return os.getenv("DRONE_DB", "drone.db")
+    """`DB_PATH` (or the older `DRONE_DB`), else the persistent volume, else the working directory."""
+    configured = os.getenv("DB_PATH") or os.getenv("DRONE_DB")
+    if configured:
+        return configured
+    if os.path.isdir(DATA_DIR) and os.access(DATA_DIR, os.W_OK | os.X_OK):
+        return os.path.join(DATA_DIR, "drone.db")
+    return "drone.db"
 
 
 @contextmanager
@@ -76,6 +94,7 @@ def connect():
 
 
 def init_db():
+    os.makedirs(os.path.dirname(os.path.abspath(db_path())), exist_ok=True)
     with connect() as conn:
         conn.executescript(SCHEMA)
 
@@ -89,6 +108,60 @@ def pack(vector):
 
 def unpack(blob):
     return np.frombuffer(blob, dtype="<f4")
+
+
+# ------------------------------------------------------------------- run history
+
+def _cutoff(days):
+    return (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+
+
+def list_runs(conn, days=RETENTION_DAYS):
+    """Runs started within the last `days`, newest first, with their frame and alert counts."""
+    rows = conn.execute(
+        "SELECT r.id,r.mode,r.source,r.status,r.started_at, COALESCE(o.pace_ms,0) AS pace_ms, "
+        "(SELECT COUNT(*) FROM frames f WHERE f.run_id=r.id) AS frame_count, "
+        "(SELECT COUNT(*) FROM alerts a WHERE a.run_id=r.id) AS alert_count "
+        "FROM runs r LEFT JOIN run_options o ON o.run_id=r.id "
+        "WHERE julianday(r.started_at) >= julianday(?) ORDER BY julianday(r.started_at) DESC, r.rowid DESC",
+        (_cutoff(days),))
+    return [dict(row) for row in rows]
+
+
+def purge_expired(conn, days=RETENTION_DAYS):
+    """Delete runs started more than `days` ago with everything that hangs off them. Returns their ids.
+
+    Unfinished runs are left alone. Visits and entities go once no detection refers to them, so memory
+    shared with a newer upload of the same day stays.
+    """
+    expired = ("SELECT id FROM runs WHERE julianday(started_at) < julianday(?) "
+               "AND status NOT IN('queued','processing')")
+    cutoff = _cutoff(days)
+    run_ids = [row[0] for row in conn.execute(expired, (cutoff,))]
+    if not run_ids:
+        return []
+    frames = f"SELECT id FROM frames WHERE run_id IN ({expired})"
+    # an escalation moves an alert's frame to a later run of the same scope, so match on both
+    alerts = f"run_id IN ({expired}) OR frame_id IN ({frames})"
+    conn.execute(f"DELETE FROM alert_dispatches WHERE alert_id IN (SELECT id FROM alerts WHERE {alerts})",
+                 (cutoff, cutoff))
+    conn.execute(f"DELETE FROM alerts WHERE {alerts}", (cutoff, cutoff))
+    conn.execute(f"DELETE FROM detections WHERE frame_id IN ({frames})", (cutoff,))
+    for table, column in (("frames", "run_id"), ("telemetry", "run_id"), ("run_options", "run_id"), ("runs", "id")):
+        conn.execute(f"DELETE FROM {table} WHERE {column} IN ({expired})", (cutoff,))
+    conn.execute("DELETE FROM visits WHERE id NOT IN "
+                 "(SELECT visit_id FROM detections WHERE visit_id IS NOT NULL)")
+    conn.execute("DELETE FROM entities WHERE id NOT IN (SELECT entity_id FROM detections) "
+                 "AND id NOT IN (SELECT entity_id FROM visits) "
+                 "AND id NOT IN (SELECT entity_id FROM alerts WHERE entity_id IS NOT NULL)")
+    return run_ids
+
+
+def run_telemetry(conn, run_id):
+    """The drone's track for a run, oldest first. It outlives the event stream."""
+    rows = conn.execute("SELECT ts,zone,lat,lon,alt_m,heading,battery FROM telemetry WHERE run_id=? "
+                        "ORDER BY julianday(ts)", (run_id,))
+    return [dict(row) for row in rows]
 
 
 # ---------------------------------------------------------------- query parsing

@@ -1,0 +1,19 @@
+# Render Blueprint: Dashboard > New > Blueprint, then pick this repository.
+services:
+  - type: web
+    name: drone-security-analyst
+    runtime: docker
+    plan: 0.5c-512mb  # a persistent disk needs a paid instance
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /healthz
+    envVars:
+      - key: DB_PATH  # set outright, so an unwritable disk fails loudly instead of falling back
+        value: /data/drone.db
+      - key: GEMINI_API_KEY
+        sync: false  # asked for when the Blueprint is created; leave empty for replay only
+      - key: MAX_DAILY_LIVE_CALLS
+        value: "200"
+    disk:
+      name: drone-data
+      mountPath: /data
+      sizeGB: 1

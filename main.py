@@ -29,25 +29,77 @@ MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 MULTIPART_OVERHEAD = 64 * 1024
 MAX_STREAMS = 100
 MAX_PACE_MS = 3000
+SEED_SCENARIO = "shift_24h"
 STATIC_INDEX = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "index.html")
 
 class Stream:
-    def __init__(self, pace_ms=0):
+    """The live event channel of a run being processed. Everything that must last is in SQLite."""
+
+    def __init__(self):
         self.events = []
         self.done = False
-        self.pace_ms = pace_ms
         self.skip = threading.Event()  # set to stop pacing and finish at once
 
 
 streams: OrderedDict[str, Stream] = OrderedDict()
 
 
+def recover_interrupted():
+    """Close runs cut off by a crash or restart: they will never finish, and nothing streams them."""
+    with db.connect() as conn:
+        orphans = [r["id"] for r in conn.execute("SELECT id FROM runs WHERE status IN('queued','processing')")]
+        for run_id in orphans:
+            summary = f"Interrupted by a server restart; results are partial. {agent.build_summary(conn, run_id)}"
+            conn.execute("UPDATE runs SET status='interrupted', summary=? WHERE id=?", (summary, run_id))
+    if orphans:
+        log.warning("marked %d unfinished run(s) as interrupted", len(orphans))
+
+
+def apply_retention():
+    """Never raises: a failed clean-up must not fail a boot or a finished run."""
+    try:
+        expired = agent.purge_expired()
+    except Exception:
+        log.exception("retention clean-up failed")
+        return
+    for run_id in expired:
+        streams.pop(run_id, None)
+    if expired:
+        log.info("deleted %d run(s) older than %d days", len(expired), db.RETENTION_DAYS)
+
+
+def seed_demo_run():
+    """With no completed run to show, replay the 24h shift, so a first visit finds a populated console.
+
+    It is indexed with the precomputed vectors: booting never waits for, or pays for, a live call.
+    `AUTO_SEED=0` turns it off.
+    """
+    if os.getenv("AUTO_SEED", "1") == "0":
+        return
+    with db.connect() as conn:
+        if conn.execute("SELECT 1 FROM runs WHERE status='done' LIMIT 1").fetchone():
+            return
+    scenario = next((s for s in agent.load_scenarios()["scenarios"] if s["id"] == SEED_SCENARIO), None)
+    if scenario is None:
+        return
+    run_id = uuid.uuid4().hex
+    _insert_run(run_id, run_id, "replay", SEED_SCENARIO, 0)
+    try:
+        agent.process_run(run_id, run_id, agent.scenario_frames(scenario), agent.replay_perceive,
+                          lambda _event: None, live_embed=False)
+        log.info("seeded the %s demo run", SEED_SCENARIO)
+    except Exception:
+        log.exception("could not seed the demo run")
+        _set_failed(run_id)
+
+
 @asynccontextmanager
 async def lifespan(_app):
     db.init_db()
-    agent.clear_dispatches()  # alert ids belong to this database
-    with db.connect() as conn:  # runs cut off by a restart will never finish
-        conn.execute("UPDATE runs SET status='failed' WHERE status IN('queued','processing')")
+    log.info("database: %s", os.path.abspath(db.db_path()))
+    recover_interrupted()
+    apply_retention()
+    seed_demo_run()
     yield
 
 
@@ -132,17 +184,27 @@ def _execute(run_id, scope, frames, perceive, delay):
         agent.process_run(run_id, scope, frames, perceive, stream.events.append, delay, stream.skip)
     except Exception:
         log.exception("run %s failed", run_id)
-        with db.connect() as conn:
-            conn.execute("UPDATE runs SET status='failed' WHERE id=?", (run_id,))
+        _set_failed(run_id)
     finally:
         stream.done = True
+        apply_retention()
 
 
-def _start_run(run_id, scope, mode, source, frames, perceive, delay=0.0, pace_ms=0):
+def _set_failed(run_id):
+    with db.connect() as conn:
+        conn.execute("UPDATE runs SET status='failed' WHERE id=?", (run_id,))
+
+
+def _insert_run(run_id, scope, mode, source, pace_ms):
     with db.connect() as conn:
         conn.execute("INSERT INTO runs(id,scope,mode,source,status,started_at) VALUES(?,?,?,?,?,?)",
                      (run_id, scope, mode, source, "queued", datetime.now(timezone.utc).isoformat()))
-    streams[run_id] = Stream(pace_ms)
+        conn.execute("INSERT INTO run_options(run_id,pace_ms) VALUES(?,?)", (run_id, pace_ms))
+
+
+def _start_run(run_id, scope, mode, source, frames, perceive, delay=0.0, pace_ms=0):
+    _insert_run(run_id, scope, mode, source, pace_ms)
+    streams[run_id] = Stream()
     while len(streams) > MAX_STREAMS:
         streams.popitem(last=False)
     threading.Thread(target=_execute, args=(run_id, scope, frames, perceive, delay), daemon=True).start()
@@ -206,13 +268,20 @@ def create_run(
                       agent.upload_frames(keyframes, start, zone), agent.gemini_perceive)
 
 
+@app.get("/api/runs")
+def list_runs():
+    with db.connect() as conn:
+        return {"runs": db.list_runs(conn), "retention_days": db.RETENTION_DAYS}
+
+
 @app.get("/api/runs/{run_id}")
 def get_run(run_id: str):
     with db.connect() as conn:
         run = _get_run(conn, run_id)
-        stream = streams.get(run_id)  # pacing is not stored: 0 once the stream is gone
+        options = conn.execute("SELECT pace_ms FROM run_options WHERE run_id=?", (run_id,)).fetchone()
         return {**{k: run[k] for k in ("id", "mode", "source", "status", "summary", "started_at")},
-                "pace_ms": stream.pace_ms if stream else 0, "entities": agent.run_entities(conn, run_id)}
+                "pace_ms": options["pace_ms"] if options else 0, "entities": agent.run_entities(conn, run_id),
+                "telemetry": db.run_telemetry(conn, run_id)}
 
 
 @app.post("/api/runs/{run_id}/finish", status_code=202)
@@ -295,8 +364,8 @@ def get_image(frame_id: int):
     return Response(row["image"], media_type=media, headers={"Cache-Control": "private, max-age=3600"})
 
 
-def _alert_json(row):
-    dispatch = agent.get_dispatch(row["id"])
+def _alert_json(conn, row):
+    dispatch = agent.get_dispatch(conn, row["id"])
     return {**dict(row), "action": json.loads(row["action"]), "acknowledged": bool(row["acknowledged"]),
             "dispatched": dispatch is not None, "dispatched_at": dispatch and dispatch["dispatched_at"],
             "dispatch": dispatch, "image_url": f"/api/frames/{row['frame_id']}/image"}
@@ -310,7 +379,7 @@ def get_alerts(run_id: str | None = None, severity: str | None = None):
         params.append(severity)
     with db.connect() as conn:
         rows = conn.execute(f"SELECT * FROM alerts WHERE {clause} ORDER BY julianday(ts) DESC, id DESC", params)
-        return {"alerts": [_alert_json(r) for r in rows]}
+        return {"alerts": [_alert_json(conn, r) for r in rows.fetchall()]}
 
 
 @app.post("/api/alerts/{alert_id}/ack")
@@ -318,9 +387,9 @@ def ack_alert(alert_id: int):
     with db.connect() as conn:
         conn.execute("UPDATE alerts SET acknowledged=1 WHERE id=?", (alert_id,))
         row = conn.execute("SELECT * FROM alerts WHERE id=?", (alert_id,)).fetchone()
-    if row is None:
-        raise HTTPException(404, "unknown alert")
-    return _alert_json(row)
+        if row is None:
+            raise HTTPException(404, "unknown alert")
+        return _alert_json(conn, row)
 
 
 class DispatchOrder(BaseModel):

@@ -13,7 +13,8 @@ import subprocess
 import sys
 import threading
 import time
-from datetime import datetime
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -28,6 +29,8 @@ from fastapi.testclient import TestClient
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 os.environ["DRONE_ENV_FILE"] = os.devnull  # tests never read a developer's .env, nor do their subprocesses
+os.environ.pop("DB_PATH", None)  # nor touch a developer's database
+os.environ["AUTO_SEED"] = "0"  # tests start from an empty database unless they ask for the demo run
 
 import agent  # noqa: E402
 import db  # noqa: E402
@@ -56,13 +59,14 @@ def wait_done(client, run_id):
 
 # ------------------------------------------------------------------ end to end
 
-@pytest.fixture(scope="module")
-def server(tmp_path_factory):
+@contextmanager
+def serve(db_path, **extra_env):
+    """A real uvicorn server on `db_path`, yielded as (client, process). Kill the process to crash it."""
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     env = {k: v for k, v in os.environ.items() if k != "GEMINI_API_KEY"}
-    env.update(DRONE_DB=str(tmp_path_factory.mktemp("e2e") / "e2e.db"), REPLAY_DELAY_S="0.02")
+    env.update(DB_PATH=str(db_path), REPLAY_DELAY_S="0.02", **extra_env)
     process = subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "main:app", "--port", str(port), "--log-level", "warning"],
         cwd=ROOT, env=env)
@@ -74,10 +78,16 @@ def server(tmp_path_factory):
                         break
                 except httpx.TransportError:
                     time.sleep(0.1)
-            yield client
+            yield client, process
     finally:
         process.terminate()
         process.wait(timeout=10)
+
+
+@pytest.fixture(scope="module")
+def server(tmp_path_factory):
+    with serve(tmp_path_factory.mktemp("e2e") / "e2e.db") as (client, _):
+        yield client
 
 
 @pytest.fixture(scope="module")
@@ -630,7 +640,6 @@ def live(tmp_path, monkeypatch):
     monkeypatch.setenv("DRONE_DB", str(tmp_path / "live.db"))
     monkeypatch.setenv("GEMINI_API_KEY", "test-key-not-real")
     monkeypatch.setattr(agent, "_client", lambda: fake)
-    monkeypatch.setitem(agent._quota, "day", None)
     with TestClient(main.app) as client:
         yield client, fake
 
@@ -680,7 +689,7 @@ def test_failed_live_frames_retry_once(live):
     assert [f["status"] for f in frames_of(client, run_id=run_id)] == ["failed", "failed"]
 
 
-def test_real_sdk_against_local_stub(monkeypatch):
+def test_real_sdk_against_local_stub(tmp_path, monkeypatch):
     """The real google-genai client, pointed at localhost: checks what we send and parse."""
     paths, embed_requests = [], []
     van = {"type": "van", "color": "white", "make_model": "", "plate": "", "activity": "parked",
@@ -711,7 +720,8 @@ def test_real_sdk_against_local_stub(monkeypatch):
     threading.Thread(target=stub.serve_forever, daemon=True).start()
     monkeypatch.setenv("GEMINI_API_KEY", "test-key-not-real")
     monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", f"http://127.0.0.1:{stub.server_port}")
-    monkeypatch.setitem(agent._quota, "day", None)
+    monkeypatch.setenv("DRONE_DB", str(tmp_path / "stub.db"))  # live calls are counted in the database
+    db.init_db()
     agent._make_client.cache_clear()
     try:
         frame = {"zone": "Gate", "ts": "2026-12-22T00:00:00+00:00", "image": b"\xff\xd8\xff"}
@@ -912,3 +922,199 @@ def test_frame_detail_history_spans_a_days_uploads(live):
     [van] = detail_of(client, frame_id)["entity_history"]
     assert van["visit_count"] == 2
     assert [(a["run_id"], a["ts"][11:16]) for a in van["appearances"]] == [(first, "09:00"), (second, "15:00")]
+
+
+# ------------------------------------------------------ persistence and restarts
+
+def age(run_id, days):
+    started = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    with db.connect() as conn:
+        conn.execute("UPDATE runs SET started_at=? WHERE id=?", (started, run_id))
+
+
+def count(table, where="1", *params):
+    with db.connect() as conn:
+        return conn.execute(f"SELECT COUNT(*) FROM {table} WHERE {where}", params).fetchone()[0]
+
+
+def history(client):
+    response = client.get("/api/runs")
+    assert response.status_code == 200, response.text
+    assert response.json()["retention_days"] == 7
+    return response.json()["runs"]
+
+
+@pytest.fixture
+def local(tmp_path, monkeypatch):
+    """A database of its own, for tests that boot the app in process."""
+    monkeypatch.setenv("DRONE_DB", str(tmp_path / "local.db"))
+    monkeypatch.setenv("REPLAY_DELAY_S", "0")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
+
+def test_db_path_prefers_the_env_then_a_persistent_volume(tmp_path, monkeypatch):
+    monkeypatch.delenv("DRONE_DB", raising=False)
+    monkeypatch.delenv("DB_PATH", raising=False)
+    monkeypatch.setattr(db, "DATA_DIR", str(tmp_path / "missing"))
+    assert db.db_path() == "drone.db"
+    monkeypatch.setattr(db, "DATA_DIR", str(tmp_path))
+    assert db.db_path() == str(tmp_path / "drone.db")
+    monkeypatch.setattr(db.os, "access", lambda *_: False)  # a read-only volume
+    assert db.db_path() == "drone.db"
+    monkeypatch.setenv("DRONE_DB", "older.db")
+    assert db.db_path() == "older.db"
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "new" / "set.db"))
+    assert db.db_path() == str(tmp_path / "new" / "set.db")
+    db.init_db()  # creates the directory
+    assert Path(db.db_path()).is_file()
+
+
+def test_policy_dispatches_and_pace_survive_a_killed_server(tmp_path):
+    path = tmp_path / "keep.db"
+    with serve(path) as (client, process):
+        assert client.post("/api/policies", json={"night_loiter_s": 20}).status_code == 200
+        response = client.post("/api/runs", data={"scenario_id": "night_loiter", "pace_ms": "50"})
+        run_id = response.json()["run_id"]
+        wait_done(client, run_id)
+        [alert] = alerts_of(client, run_id)
+        record = client.post(f"/api/alerts/{alert['id']}/dispatch", json={"operator": "Night desk"}).json()["dispatch"]
+        policy = client.get("/api/policies").json()
+        process.kill()  # no shutdown hooks run
+
+    with serve(path) as (client, _):
+        assert client.get("/api/policies").json() == policy and policy["custom"] is True
+        [after] = alerts_of(client, run_id)
+        assert after["dispatch"] == record and record["operator"] == "Night desk"
+        assert (after["dispatched"], after["acknowledged"]) == (True, True)
+        again = client.post(f"/api/alerts/{alert['id']}/dispatch").json()["dispatch"]
+        assert again == record  # still the first dispatch
+        run = client.get(f"/api/runs/{run_id}").json()
+        assert (run["status"], run["pace_ms"]) == ("done", 50)
+        [night] = [s for s in agent.load_scenarios()["scenarios"] if s["id"] == "night_loiter"]
+        assert [t["zone"] for t in run["telemetry"]] == [f["zone"] for f in night["frames"]]
+        assert client.get(f"/api/runs/{run_id}/events").status_code == 204
+        client.post("/api/policies", json={"reset": True})
+
+
+def test_boot_marks_runs_cut_off_by_a_crash_as_interrupted(tmp_path, monkeypatch):
+    path = tmp_path / "crash.db"
+    with serve(path) as (client, process):
+        finished = play(client, "f150_repeat").id
+        response = client.post("/api/runs", data={"scenario_id": "night_loiter", "pace_ms": "3000"})
+        cut_off = response.json()["run_id"]
+        for _ in range(100):
+            if frames_of(client, run_id=cut_off):
+                break
+            time.sleep(0.05)
+        assert client.get(f"/api/runs/{cut_off}").json()["status"] == "processing"
+        process.kill()
+
+    monkeypatch.setenv("DRONE_DB", str(path))
+    with db.connect() as conn:  # a crash between accepting a run and starting it
+        conn.execute("INSERT INTO runs(id,scope,mode,source,status,started_at) VALUES('q','q','replay','x',"
+                     "'queued',?)", (datetime.now(timezone.utc).isoformat(),))
+
+    with serve(path) as (client, _):
+        run = client.get(f"/api/runs/{cut_off}").json()
+        assert run["status"] == "interrupted"
+        assert run["summary"].startswith("Interrupted by a server restart") and "1 frames" in run["summary"]
+        assert client.get("/api/runs/q").json()["status"] == "interrupted"
+        assert client.get(f"/api/runs/{finished}").json()["status"] == "done"
+        assert client.get(f"/api/runs/{cut_off}/events").status_code == 204  # nothing to wait for
+        assert len(frames_of(client, run_id=cut_off)) == 1  # what was stored is kept
+
+
+def test_retention_deletes_old_runs_and_everything_under_them(local):
+    with TestClient(main.app) as client:
+        old, kept = play(client, "night_loiter").id, play(client, "f150_repeat").id
+        [alert] = alerts_of(client, old)
+        client.post(f"/api/alerts/{alert['id']}/dispatch")
+        age(old, 8)
+        age(kept, 6.9)
+        assert [r["id"] for r in history(client)] == [kept]  # hidden before it is even deleted
+        kept_entities = count("entities", "scope=?", kept)
+
+    with TestClient(main.app) as client:  # a restart applies the window
+        assert client.get(f"/api/runs/{old}").status_code == 404
+        for table in ("telemetry", "frames", "alerts", "run_options"):
+            assert count(table, "run_id=?", old) == 0 and count(table, "run_id=?", kept) > 0, table
+        assert count("alert_dispatches") == 0
+        assert count("entities", "scope=?", old) == 0 and count("entities", "scope=?", kept) == kept_entities
+        assert count("visits", "entity_id NOT IN (SELECT id FROM entities)") == 0
+        assert count("detections", "frame_id NOT IN (SELECT id FROM frames)") == 0
+        with db.connect() as conn:  # the search index must agree with the frames left
+            conn.execute("INSERT INTO frames_fts(frames_fts,rank) VALUES('integrity-check',1)")
+        assert len(frames_of(client, q="truck")) == 6 and frames_of(client, q="loitering") == []
+        again = play(client, "night_loiter")  # freed row ids are reused without trouble
+        assert alerts_of(client, again.id)[0]["dispatched"] is False
+
+
+def test_retention_also_runs_after_a_run_completes(local):
+    with TestClient(main.app) as client:
+        old = play(client, "night_loiter").id
+        age(old, 8)
+        new = play(client, "normal_patrol").id
+        for _ in range(100):
+            if client.get(f"/api/runs/{old}").status_code == 404:
+                break
+            time.sleep(0.05)
+        assert client.get(f"/api/runs/{old}").status_code == 404
+        assert client.get(f"/api/runs/{old}/events").status_code == 404
+        assert [r["id"] for r in history(client)] == [new]
+
+
+def test_retention_keeps_memory_that_a_newer_upload_shares(live):
+    client, _ = live
+    first = _upload(client, start="2026-12-22T09:00:00+05:30")
+    wait_done(client, first)
+    second = _upload(client, start="2026-12-22T15:00:00+05:30")
+    wait_done(client, second)
+    age(first, 8)
+    assert agent.purge_expired() == [first]
+    [van] = client.get(f"/api/runs/{second}").json()["entities"]
+    assert van["visit_count"] == 1  # the expired visit is gone, the van is still known
+    assert count("visits") == 1 and len(alerts_of(client, second)) == 1
+
+
+def test_run_history_lists_the_last_week_newest_first(local):
+    with TestClient(main.app) as client:
+        assert history(client) == []
+        first, second = play(client, "f150_repeat").id, play(client, "normal_patrol").id
+        listed = history(client)
+        assert [r["id"] for r in listed] == [second, first]
+        assert listed[1] == {"id": first, "mode": "replay", "source": "f150_repeat", "status": "done",
+                             "started_at": listed[1]["started_at"], "pace_ms": 0, "frame_count": 10,
+                             "alert_count": 1}
+        assert listed[0]["alert_count"] == 0
+
+
+def test_empty_database_is_seeded_with_the_24h_shift(local, monkeypatch):
+    monkeypatch.setenv("AUTO_SEED", "1")
+
+    def no_live_calls():
+        raise AssertionError("booting must not call Gemini")
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key-not-real")
+    monkeypatch.setattr(agent, "_client", no_live_calls)
+    with TestClient(main.app) as client:
+        [seeded] = history(client)  # already complete when the first request arrives
+        assert (seeded["source"], seeded["status"], seeded["mode"]) == ("shift_24h", "done", "replay")
+        assert (seeded["frame_count"], seeded["alert_count"]) == (16, 3)
+        assert "Blue Ford F150" in client.get(f"/api/runs/{seeded['id']}").json()["summary"]
+        assert agent.quota_left() == 200
+    with TestClient(main.app) as client:  # a restart does not seed twice
+        assert [r["id"] for r in history(client)] == [seeded["id"]]
+    age(seeded["id"], 8)
+    with TestClient(main.app) as client:  # once it has expired there is nothing to show, so seed again
+        [fresh] = history(client)
+        assert fresh["id"] != seeded["id"] and fresh["status"] == "done"
+
+
+def test_daily_live_call_count_survives_a_restart(live, monkeypatch):
+    client, _ = live
+    monkeypatch.setenv("MAX_DAILY_LIVE_CALLS", "50")
+    wait_done(client, _upload(client))
+    left = client.get("/healthz").json()["live_calls_left"]
+    assert left < 50
+    with TestClient(main.app) as restarted:
+        assert restarted.get("/healthz").json()["live_calls_left"] == left

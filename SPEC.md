@@ -40,7 +40,7 @@ flowchart LR
 
 Deduplicate on entity + zone for the cooldown (default 10 min). Repeats increment `occurrences`; higher severity escalates the same alert. Actions are recommendations, never flight commands.
 
-**Policy tuner.** Operators change these thresholds live; the rule engine reads the active policy once per frame. One policy serves the whole server. It is held in memory, so a restart restores the defaults, and the endpoint has no authentication. Raised alerts are not recomputed: re-run a scenario to see a change. Search phrases such as "after hours" keep their fixed times.
+**Policy tuner.** Operators change these thresholds live; the rule engine reads the active policy once per frame. One policy serves the whole server. It is stored in `app_policies`, so it survives a restart, and the endpoint has no authentication. Raised alerts are not recomputed: re-run a scenario to see a change. Search phrases such as "after hours" keep their fixed times.
 
 | Key                      | Default   | Accepted             |
 | ------------------------ | --------- | -------------------- |
@@ -98,6 +98,31 @@ CREATE TRIGGER frames_ai AFTER INSERT ON frames BEGIN
   VALUES(new.id,new.caption,new.objects_text,new.zone);
 END; -- frames are append-only
 ```
+
+Persistence adds these, without changing a column above. Server state that must last lives in SQLite; only the SSE channel of a run being processed is held in memory.
+
+```sql
+CREATE TABLE app_policies(key TEXT PRIMARY KEY, value TEXT NOT NULL); -- value is JSON
+CREATE TABLE alert_dispatches(
+  alert_id INTEGER PRIMARY KEY REFERENCES alerts(id), operator TEXT NOT NULL, dispatched_at TEXT NOT NULL,
+  action TEXT NOT NULL, zone TEXT NOT NULL, rule TEXT NOT NULL, severity TEXT NOT NULL);
+CREATE TABLE run_options(run_id TEXT PRIMARY KEY REFERENCES runs(id), pace_ms INTEGER NOT NULL);
+CREATE TABLE live_quota(day TEXT PRIMARY KEY, used INTEGER NOT NULL); -- daily live call cap
+CREATE TRIGGER frames_ad AFTER DELETE ON frames BEGIN
+  INSERT INTO frames_fts(frames_fts,rowid,caption,objects_text,zone)
+  VALUES('delete',old.id,old.caption,old.objects_text,old.zone);
+END; -- only retention deletes frames
+```
+
+All tables and triggers are created with `IF NOT EXISTS`, so an older database gains them on boot.
+
+**Database path.** `DB_PATH` (the older `DRONE_DB` still works when it is unset). Without either: `/data/drone.db` if `/data` exists and is writable, else `./drone.db`.
+
+**Crash recovery.** On boot, every `queued` or `processing` run becomes `interrupted`, with a summary of what it had stored. `interrupted` is final, like `done` and `failed`.
+
+**Retention.** `retention_days` is 7, counted from `runs.started_at`. On boot and after each run finishes, older runs are deleted with their telemetry, frames (and FTS rows), detections, alerts, dispatches and options, then the visits and entities no detection refers to. Unfinished runs are never deleted.
+
+**Cold start.** If no run is `done` on boot, the `shift_24h` scenario is replayed to completion before the server accepts requests, indexed with the precomputed vectors so that no live call is made. `AUTO_SEED=0` turns this off.
 
 Embeddings: `gemini-embedding-001`, 768 dimensions, L2-normalized. SSE events follow this JSON Schema:
 
@@ -210,6 +235,9 @@ scenarios.json       # frames, telemetry, recorded outputs, vectors
 static/index.html    # dashboard
 tests/test_agent.py  # acceptance tests
 requirements.txt
+Dockerfile           # production image
+render.yaml          # Render Blueprint
+README.md            # local run and deployment
 ```
 
 ## 4. Endpoints
@@ -220,7 +248,8 @@ requirements.txt
 | GET    | `/healthz`                  | Health, live-mode availability                                                                 |
 | GET    | `/api/scenarios`            | Built-in scenarios                                                                             |
 | POST   | `/api/runs`                 | Multipart: `scenario_id` + optional `pace_ms`, or `files[]` + `start_at` + `zone`; returns 202 |
-| GET    | `/api/runs/{id}`            | Status, summary, `pace_ms`, entities                                                           |
+| GET    | `/api/runs`                 | Runs of the last 7 days, newest first                                                          |
+| GET    | `/api/runs/{id}`            | Status, summary, `pace_ms`, entities, telemetry                                                |
 | GET    | `/api/runs/{id}/events`     | SSE stream                                                                                     |
 | POST   | `/api/runs/{id}/finish`     | Stop pacing and process the remaining frames at once; returns 202                              |
 | GET    | `/api/frames`               | `run_id`, `q`, `object`, `zone`, `from`, `to`                                                  |
@@ -233,21 +262,25 @@ requirements.txt
 | GET    | `/api/policies`             | `{policy, defaults, bounds, custom}`                                                           |
 | POST   | `/api/policies`             | Partial policy update, or `{"reset": true}`; same response as GET                              |
 
+**Run history.** `GET /api/runs` returns `{"runs": [{id, mode, source, status, started_at, pace_ms, frame_count, alert_count}], "retention_days": 7}`. It lists uploads too, and there is no authentication: anyone who can reach the server can see them. `GET /api/runs/{id}` also returns `telemetry`, a list of `{ts, zone, lat, lon, alt_m, heading, battery}`, so a past run keeps its radar track after the event stream is gone.
+
 **Frame detail.** `GET /api/frames/{id}` returns one frame for the inspector; an unknown id returns 404. It has no authentication, like the image endpoint. `GET /api/frames` is unchanged, and its `objects[].bbox` stays as stored, `[x_min, y_min, x_max, y_max]`.
 
 - `frame`: the list's frame object plus `idx`.
 - `detections`: `{id, entity_id, entity_label, type, activity, confidence, bbox, bbox_source}`. Here `bbox` is `[x, y, w, h]`, normalised to 0–1 and inside the image. `bbox_source` is `stored`, or `synthesized` when the stored box is missing or unusable: a repeatable placeholder from the detection's index and type, which does not locate the object.
 - `entity_history`: for each entity in the frame, `{entity_id, entity_label, type, visit_count, total_dwell_s, appearances}`. Totals come from memory's visits. `appearances` is `[{frame_id, run_id, idx, ts, zone, activity, dwell_s, frame_ids}]`, oldest first, across the entity's scope (so it can span a day's uploads). There is one entry per visit and zone: `frame_id`, `ts` and `activity` are its first frame's, `dwell_s` is the dwell gained in it and `frame_ids` are all its frames.
 
-**Simulated dispatch.** `POST /api/alerts/{id}/dispatch` takes an optional body `{"operator": "Autonomous Console"}` (1–80 characters; that name is the default). No flight command is sent. It records the alert's recommended action, acknowledges the alert and returns `{"ok": true, "dispatch": {alert_id, operator, dispatched_at, action, zone, rule, severity}}`, with `dispatched_at` in UTC ISO 8601. An unknown alert returns 404. An alert is dispatched once: a repeat returns the first record. If the alert escalates afterwards, it becomes unacknowledged again but keeps that record. The `dispatch` event is emitted only while the run's stream is active. Records are held in memory, not in the schema, so a restart forgets them while `acknowledged` persists. Every alert in `GET /api/alerts` (and in the ack response) carries `dispatched`, `dispatched_at` (null until dispatched) and `dispatch` (the record, or null).
+**Simulated dispatch.** `POST /api/alerts/{id}/dispatch` takes an optional body `{"operator": "Autonomous Console"}` (1–80 characters; that name is the default). No flight command is sent. It records the alert's recommended action, acknowledges the alert and returns `{"ok": true, "dispatch": {alert_id, operator, dispatched_at, action, zone, rule, severity}}`, with `dispatched_at` in UTC ISO 8601. An unknown alert returns 404. An alert is dispatched once: a repeat returns the first record. If the alert escalates afterwards, it becomes unacknowledged again but keeps that record. The `dispatch` event is emitted only while the run's stream is active. Records are stored in `alert_dispatches`, so they survive a restart. Every alert in `GET /api/alerts` (and in the ack response) carries `dispatched`, `dispatched_at` (null until dispatched) and `dispatch` (the record, or null).
 
 **Command center.** Each alert card has "Dispatch Drone", which becomes a "Dispatched ✓" badge. The radar card shows a banner for the latest dispatch and rings its zone; "Stand Down" clears the banner in that browser only and keeps the record. "Export Incident Report", enabled whenever a run is loaded, downloads `flytbase-incident-report-{run_id}.md`, built in the browser: run ID and mode, patrol summary, the policy active at export time, a timestamped alert table (severity, zone, dwell and visits, recommended action, dispatch and ack status) and the keyframe log.
 
-**Paced playback.** `pace_ms` (default 0, clamped to 0–3000) applies to replay runs only: that many milliseconds pass between one frame's events and the next, replacing the default replay delay (`REPLAY_DELAY_S`, 0.3 s), which still applies at 0. It is held in memory, not in the schema, so it reads 0 for uploads and once the server no longer holds the run's stream.
+**Paced playback.** `pace_ms` (default 0, clamped to 0–3000) applies to replay runs only: that many milliseconds pass between one frame's events and the next, replacing the default replay delay (`REPLAY_DELAY_S`, 0.3 s), which still applies at 0. It is stored in `run_options` and reads 0 for uploads.
 
 `POST /api/policies` applies a valid body as a whole. An unknown key, a wrong type, an out-of-range value or equal curfew times returns 422 and changes nothing. With `reset`, the defaults are restored first and any other keys are then applied.
 
 **Frame inspector.** An SVG overlay draws a corner-bracketed box and a label (`Blue Ford F150 • 96%`) per detection: rose for an entity with an alert in the run, else amber for a person and emerald for anything else. A synthesized box is dashed and labelled `est.`. "Boxes: ON/OFF" hides them. "Entity Cross-Frame Trail" lists each entity's visits and total dwell, with an `HH:MM • Zone` chip per appearance that opens that frame.
+
+**Run history menu.** "History (7d)" in the top bar lists the runs of `GET /api/runs` with time, mode, status and alert count; choosing one reopens it. With no run in the URL, the dashboard opens the newest `done` run.
 
 **Policy drawer.** A Policies button in the top bar, with an amber dot while the policy differs from the defaults, opens a slide-over with a control per key, "Reset Defaults" and "Save & Re-Run Current Scenario" ("Save Policy" when no scenario is loaded). The architecture drawer shows the active thresholds.
 
@@ -262,4 +295,4 @@ The first three cases assume the default policy.
 - `repeat_visit_threshold` 3: the F150 scenario raises no alert.
 - `night_loiter_s` 20: the main gate alert turns high at 00:00:20.
 
-Render: `uvicorn main:app --host 0.0.0.0 --port $PORT`; set `GEMINI_API_KEY`. Free instances sleep after 15 min and lose SQLite; use an always-on instance during review. Cap daily live calls. To scale past one site, move to Postgres with a vector index.
+Docker: `python:3.11-slim`, one worker, `--port ${PORT:-8000}`, image default `PORT=7860`. `render.yaml` mounts a disk at `/data`; `README.md` covers Render and Hugging Face Spaces. Set `GEMINI_API_KEY` as a secret. Free instances sleep and lose SQLite; use an always-on instance with a persistent disk during review. Cap daily live calls. To scale past one site, move to Postgres with a vector index.

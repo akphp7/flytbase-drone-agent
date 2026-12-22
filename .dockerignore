@@ -1,0 +1,9 @@
+# the Dockerfile copies named files only; this keeps the build context small and secret-free
+.git
+.env
+*.db
+*.db-wal
+*.db-shm
+__pycache__/
+.pytest_cache/
+tests/

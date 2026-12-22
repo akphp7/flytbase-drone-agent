@@ -61,9 +61,7 @@ POLICY_BOUNDS = {
     "cooldown_min": (1, 60),
 }
 _HHMM = r"^([01][0-9]|2[0-3]):[0-5][0-9]$"
-# Server-wide and held in memory: a restart restores the defaults. Replaced whole, never mutated,
-# so a reader always sees one consistent policy.
-_policy = dict(POLICY_DEFAULTS)
+# Server-wide and stored in `app_policies`, so it survives a restart.
 _policy_lock = threading.Lock()
 
 
@@ -86,36 +84,46 @@ class PolicyUpdate(BaseModel):
     cooldown_min: int | None = _bounded("cooldown_min")
 
 
-def get_policy():
-    return dict(_policy)
+def _stored_policy(conn):
+    """The saved thresholds over the defaults. A saved value that is no longer valid is ignored."""
+    policy = dict(POLICY_DEFAULTS)
+    for row in conn.execute("SELECT key,value FROM app_policies"):
+        try:
+            update = PolicyUpdate.model_validate({row["key"]: json.loads(row["value"])})
+        except ValueError:
+            log.warning("ignoring the invalid stored policy value %r", row["key"])
+            continue
+        policy.update(update.model_dump(exclude={"reset"}, exclude_none=True))
+    return policy
+
+
+def get_policy(conn=None):
+    if conn is not None:
+        return _stored_policy(conn)
+    with db.connect() as own:
+        return _stored_policy(own)
 
 
 def update_policy(update):
-    """Apply a PolicyUpdate to the active policy and return it."""
-    global _policy
-    with _policy_lock:
-        merged = dict(POLICY_DEFAULTS if update.reset else _policy)
+    """Apply a PolicyUpdate to the active policy, save it and return it."""
+    with _policy_lock, db.connect() as conn:
+        merged = dict(POLICY_DEFAULTS) if update.reset else _stored_policy(conn)
         merged.update(update.model_dump(exclude={"reset"}, exclude_none=True))
         if merged["after_hours_start"] == merged["after_hours_end"]:
             raise ValueError("after_hours_start and after_hours_end must differ")
-        _policy = merged
-    return dict(merged)
+        conn.executemany("INSERT OR REPLACE INTO app_policies(key,value) VALUES(?,?)",
+                         [(key, json.dumps(value)) for key, value in merged.items()])
+    return merged
 
 
 # ----------------------------------------------------------- simulated dispatch
 
-# Held in memory so the `alerts` schema stays as specified: a restart forgets every dispatch.
+# Stored in `alert_dispatches`, beside the `alerts` table whose schema stays as specified.
 # No flight command is ever sent.
-_dispatches = {}  # alert_id -> record, never mutated once stored
-
-
-def get_dispatch(alert_id):
-    record = _dispatches.get(alert_id)
-    return dict(record) if record else None
-
-
-def clear_dispatches():
-    _dispatches.clear()
+def get_dispatch(conn, alert_id):
+    row = conn.execute("SELECT alert_id,operator,dispatched_at,action,zone,rule,severity "
+                       "FROM alert_dispatches WHERE alert_id=?", (alert_id,)).fetchone()
+    return None if row is None else {**dict(row), "action": json.loads(row["action"])}
 
 
 def dispatch_alert(alert_id, operator):
@@ -130,16 +138,21 @@ def dispatch_alert(alert_id, operator):
         if row is None:
             return None
         conn.execute("UPDATE alerts SET acknowledged=1 WHERE id=?", (alert_id,))
-        record = _dispatches.get(alert_id)
-        is_new = record is None
-        if is_new:
-            record = _dispatches[alert_id] = {
-                "alert_id": alert_id, "operator": operator,
-                "dispatched_at": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
-                "action": json.loads(row["action"]),
-                "zone": row["zone"], "rule": row["rule"], "severity": row["severity"],
-            }
-    return row["run_id"], dict(record), is_new
+        is_new = conn.execute(
+            "INSERT OR IGNORE INTO alert_dispatches(alert_id,operator,dispatched_at,action,zone,rule,severity) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (alert_id, operator, datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+             row["action"], row["zone"], row["rule"], row["severity"])).rowcount == 1
+        record = get_dispatch(conn, alert_id)
+    return row["run_id"], record, is_new
+
+
+def purge_expired():
+    """Apply the retention window. Returns the ids of the deleted runs."""
+    today = datetime.now(timezone.utc).date().isoformat()
+    with _memory_lock, db.connect() as conn:  # never while a frame is being matched against memory
+        conn.execute("DELETE FROM live_quota WHERE day < ?", (today,))
+        return db.purge_expired(conn)
 
 
 # -------------------------------------------------------------------- scenarios
@@ -165,7 +178,6 @@ class QuotaExceeded(RuntimeError):
     pass
 
 
-_quota = {"day": None, "used": 0}
 _quota_lock = threading.Lock()
 
 
@@ -173,22 +185,28 @@ def live_available():
     return bool(os.getenv("GEMINI_API_KEY"))
 
 
+def _daily_limit():
+    return int(os.getenv("MAX_DAILY_LIVE_CALLS", "200"))
+
+
+def _calls_used(conn, day):
+    row = conn.execute("SELECT used FROM live_quota WHERE day=?", (day,)).fetchone()
+    return row["used"] if row else 0
+
+
 def quota_left():
-    limit = int(os.getenv("MAX_DAILY_LIVE_CALLS", "200"))
-    today = datetime.now(timezone.utc).date()
-    with _quota_lock:
-        return limit if _quota["day"] != today else max(0, limit - _quota["used"])
+    with db.connect() as conn:
+        return max(0, _daily_limit() - _calls_used(conn, datetime.now(timezone.utc).date().isoformat()))
 
 
 def _charge():
-    limit = int(os.getenv("MAX_DAILY_LIVE_CALLS", "200"))
-    today = datetime.now(timezone.utc).date()
-    with _quota_lock:
-        if _quota["day"] != today:
-            _quota.update(day=today, used=0)
-        if _quota["used"] >= limit:
+    """Count one live call against today's cap. Stored, so a restart does not reset it."""
+    day = datetime.now(timezone.utc).date().isoformat()
+    with _quota_lock, db.connect() as conn:
+        if _calls_used(conn, day) >= _daily_limit():
             raise QuotaExceeded("daily live call limit reached")
-        _quota["used"] += 1
+        conn.execute("INSERT INTO live_quota(day,used) VALUES(?,1) "
+                     "ON CONFLICT(day) DO UPDATE SET used=used+1", (day,))
 
 
 @functools.lru_cache(maxsize=1)
@@ -544,7 +562,7 @@ def known_digest(scope):
 
 def is_night(moment, policy=None):
     """Inside the curfew window: start inclusive, end exclusive, wrapping midnight if start > end."""
-    policy = policy or _policy
+    policy = policy or POLICY_DEFAULTS
     now = f"{moment:%H:%M}"
     start, end = policy["after_hours_start"], policy["after_hours_end"]
     if start > end:
@@ -554,7 +572,7 @@ def is_night(moment, policy=None):
 
 def evaluate(obj_type, moment, dwell_s, visit_number, policy=None):
     """The most severe rule that fires, as (rule, severity), or None."""
-    policy = policy or _policy
+    policy = policy or POLICY_DEFAULTS
     vehicle = obj_type in db.VEHICLES
     if not (vehicle or obj_type == "person"):
         return None
@@ -587,7 +605,7 @@ def raise_alert(conn, run_id, frame_id, entity_id, zone, ts, rule, severity, mes
     Returns the SSE alert payload when an alert is new or escalated, else None.
     """
     moment = datetime.fromisoformat(ts)
-    cooldown = timedelta(minutes=(policy or _policy)["cooldown_min"])
+    cooldown = timedelta(minutes=(policy or POLICY_DEFAULTS)["cooldown_min"])
     until = (moment + cooldown).isoformat()
     existing = conn.execute(
         "SELECT * FROM alerts WHERE entity_id=? AND zone=? AND julianday(cooldown_until) > julianday(?) "
@@ -622,7 +640,7 @@ def ingest_frame(conn, run_id, scope, index, frame, seen, vector, embed_model):
     """Memory, rules and indexing for one perceived frame. Returns its SSE events."""
     ts, zone, telemetry = frame["ts"], frame["zone"], frame["telemetry"]
     moment = datetime.fromisoformat(ts)
-    policy = get_policy()  # read per frame, so a change applies at once but never mid-frame
+    policy = get_policy(conn)  # read per frame, so a change applies at once but never mid-frame
     conn.execute("INSERT OR IGNORE INTO telemetry VALUES(?,?,?,?,?,?,?,?)",
                  (run_id, ts, telemetry["lat"], telemetry["lon"], telemetry["alt_m"],
                   telemetry["heading"], telemetry["battery"], zone))
@@ -672,12 +690,12 @@ def ingest_frame(conn, run_id, scope, index, frame, seen, vector, embed_model):
     return events
 
 
-def _index_vectors(batch, seen):
+def _index_vectors(batch, seen, live_embed=True):
     """Embed captions live when possible, else fall back to the precomputed vectors."""
     texts = [f"{s.caption} {' '.join(f'{o.color} {o.make_model} {o.type} {o.activity}' for o in s.objects)} "
              f"at {f['zone']}" if s else "" for f, s in zip(batch, seen)]
     wanted = [i for i, text in enumerate(texts) if text]
-    if wanted and live_available():
+    if wanted and live_embed and live_available():
         try:
             vectors = dict(zip(wanted, embed_texts([texts[i] for i in wanted])))
             return [(vectors.get(i), EMBED_MODEL) for i in range(len(batch))]
@@ -687,7 +705,7 @@ def _index_vectors(batch, seen):
     return [(frame.get("vector"), precomputed) for frame in batch]
 
 
-def process_run(run_id, scope, frames, perceive, emit, delay=0.0, skip=None):
+def process_run(run_id, scope, frames, perceive, emit, delay=0.0, skip=None, live_embed=True):
     """Perceive in batches of four, then run memory and rules frame by frame.
 
     `delay` seconds pass between one frame's events and the next; setting `skip` ends the waiting.
@@ -698,7 +716,7 @@ def process_run(run_id, scope, frames, perceive, emit, delay=0.0, skip=None):
     for start in range(0, len(frames), BATCH_SIZE):
         batch = frames[start:start + BATCH_SIZE]
         seen = perceive(batch, known_digest(scope))
-        vectors = _index_vectors(batch, seen)
+        vectors = _index_vectors(batch, seen, live_embed)
         for frame, result, (vector, embed_model) in zip(batch, seen, vectors):
             with _memory_lock, db.connect() as conn:
                 events = ingest_frame(conn, run_id, scope, index, frame, result, vector, embed_model)
