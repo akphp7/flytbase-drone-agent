@@ -28,12 +28,15 @@ log = logging.getLogger("main")
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 MULTIPART_OVERHEAD = 64 * 1024
 MAX_STREAMS = 100
+MAX_PACE_MS = 3000
 STATIC_INDEX = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "index.html")
 
 class Stream:
-    def __init__(self):
+    def __init__(self, pace_ms=0):
         self.events = []
         self.done = False
+        self.pace_ms = pace_ms
+        self.skip = threading.Event()  # set to stop pacing and finish at once
 
 
 streams: OrderedDict[str, Stream] = OrderedDict()
@@ -105,7 +108,7 @@ def _execute(run_id, scope, frames, perceive, delay):
     try:
         with db.connect() as conn:
             conn.execute("UPDATE runs SET status='processing' WHERE id=?", (run_id,))
-        agent.process_run(run_id, scope, frames, perceive, stream.events.append, delay)
+        agent.process_run(run_id, scope, frames, perceive, stream.events.append, delay, stream.skip)
     except Exception:
         log.exception("run %s failed", run_id)
         with db.connect() as conn:
@@ -114,11 +117,11 @@ def _execute(run_id, scope, frames, perceive, delay):
         stream.done = True
 
 
-def _start_run(run_id, scope, mode, source, frames, perceive, delay=0.0):
+def _start_run(run_id, scope, mode, source, frames, perceive, delay=0.0, pace_ms=0):
     with db.connect() as conn:
         conn.execute("INSERT INTO runs(id,scope,mode,source,status,started_at) VALUES(?,?,?,?,?,?)",
                      (run_id, scope, mode, source, "queued", datetime.now(timezone.utc).isoformat()))
-    streams[run_id] = Stream()
+    streams[run_id] = Stream(pace_ms)
     while len(streams) > MAX_STREAMS:
         streams.popitem(last=False)
     threading.Thread(target=_execute, args=(run_id, scope, frames, perceive, delay), daemon=True).start()
@@ -134,6 +137,7 @@ def create_run(
     bracket_files: list[UploadFile] = File(default=[], alias="files[]"),
     start_at: str | None = Form(None),
     zone: str | None = Form(None),
+    pace_ms: int = Form(0),
 ):
     uploads = files + bracket_files
     if bool(scenario_id) == bool(uploads):
@@ -145,8 +149,10 @@ def create_run(
         scenario = next((s for s in agent.load_scenarios()["scenarios"] if s["id"] == scenario_id), None)
         if scenario is None:
             raise HTTPException(404, "unknown scenario")
+        pace_ms = min(max(pace_ms, 0), MAX_PACE_MS)
+        delay = pace_ms / 1000.0 if pace_ms else float(os.getenv("REPLAY_DELAY_S", "0.3"))
         return _start_run(run_id, run_id, "replay", scenario_id, agent.scenario_frames(scenario),
-                          agent.replay_perceive, float(os.getenv("REPLAY_DELAY_S", "0.3")))
+                          agent.replay_perceive, delay, pace_ms)
 
     if not agent.live_available():  # replay never stands in for an upload
         raise HTTPException(503, "live analysis of uploads needs GEMINI_API_KEY")
@@ -183,8 +189,20 @@ def create_run(
 def get_run(run_id: str):
     with db.connect() as conn:
         run = _get_run(conn, run_id)
+        stream = streams.get(run_id)  # pacing is not stored: 0 once the stream is gone
         return {**{k: run[k] for k in ("id", "mode", "source", "status", "summary", "started_at")},
-                "entities": agent.run_entities(conn, run_id)}
+                "pace_ms": stream.pace_ms if stream else 0, "entities": agent.run_entities(conn, run_id)}
+
+
+@app.post("/api/runs/{run_id}/finish", status_code=202)
+def finish_run(run_id: str):
+    """Stop pacing a replay: the remaining frames are processed without waiting."""
+    with db.connect() as conn:
+        run = _get_run(conn, run_id)
+    stream = streams.get(run_id)
+    if stream:
+        stream.skip.set()
+    return {"run_id": run_id, "status": run["status"]}
 
 
 @app.get("/api/runs/{run_id}/events")

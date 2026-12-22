@@ -11,7 +11,6 @@ import os
 import re
 import tempfile
 import threading
-import time
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
@@ -583,8 +582,12 @@ def _index_vectors(batch, seen):
     return [(frame.get("vector"), precomputed) for frame in batch]
 
 
-def process_run(run_id, scope, frames, perceive, emit, delay=0.0):
-    """Perceive in batches of four, then run memory and rules frame by frame."""
+def process_run(run_id, scope, frames, perceive, emit, delay=0.0, skip=None):
+    """Perceive in batches of four, then run memory and rules frame by frame.
+
+    `delay` seconds pass between one frame's events and the next; setting `skip` ends the waiting.
+    """
+    skip = skip or threading.Event()
     index = 0
     failed = 0
     for start in range(0, len(frames), BATCH_SIZE):
@@ -598,8 +601,8 @@ def process_run(run_id, scope, frames, perceive, emit, delay=0.0):
                 emit(event)
             index += 1
             failed += result is None
-            if delay:
-                time.sleep(delay)
+            if delay and index < len(frames):
+                skip.wait(delay)
     status = "failed" if failed == len(frames) else "done"
     with db.connect() as conn:
         conn.execute("UPDATE runs SET status=?, summary=? WHERE id=?",

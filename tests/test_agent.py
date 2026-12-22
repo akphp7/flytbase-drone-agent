@@ -263,6 +263,38 @@ def test_ack_resume_and_errors(server, runs):
     assert upload.status_code == 503  # replay never stands in for an upload
 
 
+def test_paced_replay_streams_everything(server, runs):
+    started = time.monotonic()
+    response = server.post("/api/runs", data={"scenario_id": "night_loiter", "pace_ms": "50"})
+    assert response.status_code == 202, response.text
+    run_id = response.json()["run_id"]
+    events = read_events(server, run_id)  # returns once the server ends the stream
+    elapsed = time.monotonic() - started
+    run = wait_done(server, run_id)
+    assert run["status"] == "done" and run["pace_ms"] == 50
+    frames = [e for e in events if e["event"] == "frame"]
+    assert len(frames) == 6 and elapsed >= 5 * 0.05  # five gaps between six frames
+    assert [e["data"]["severity"] for e in events if e["event"] == "alert"] == ["medium", "high"]
+    assert [e["event"] for e in events] == [e["event"] for e in runs["night_loiter"].events]
+    assert runs["night_loiter"].run["pace_ms"] == 0
+
+
+def test_pace_is_clamped_and_can_be_skipped(server):
+    def start(pace_ms):
+        response = server.post("/api/runs", data={"scenario_id": "night_loiter", "pace_ms": pace_ms})
+        assert response.status_code == 202, response.text
+        return response.json()["run_id"]
+
+    assert wait_done(server, start("-500"))["pace_ms"] == 0
+    slow = start("999999")
+    run = server.get(f"/api/runs/{slow}").json()
+    assert run["pace_ms"] == 3000 and run["status"] in ("queued", "processing")
+    assert server.post(f"/api/runs/{slow}/finish").status_code == 202
+    assert wait_done(server, slow)["status"] == "done"  # within 10 s; five 3 s gaps would take 15 s
+    assert len([e for e in read_events(server, slow) if e["event"] == "frame"]) == 6
+    assert server.post("/api/runs/nope/finish").status_code == 404
+
+
 # ------------------------------------------------------- rules and ingestion
 
 def test_rule_thresholds():

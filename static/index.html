@@ -51,6 +51,14 @@
   .sweep { transform-origin: 200px 150px; animation: sweep 5s linear infinite; }
   @keyframes sweep { to { transform: rotate(360deg); } }
   .glide { transition: transform .6s cubic-bezier(.4,0,.2,1); }
+  .glide-live { transition-duration: 1.2s; }
+  .alt-ring { transition: r .6s ease; }
+  /* On an overlay: the card's own animation is taken by .rise. */
+  .alert-pulse { position: relative; }
+  .alert-pulse::after { content: ""; position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
+                        animation: alertpulse 1.1s ease-out 2 both; }
+  @keyframes alertpulse { 0% { box-shadow: 0 0 0 0 rgba(var(--pulse), .65); background-color: rgba(var(--pulse), .18); }
+                          100% { box-shadow: 0 0 0 9px rgba(var(--pulse), 0); background-color: rgba(var(--pulse), 0); } }
   .zone-alert { animation: zonepulse 1.6s ease-in-out infinite; }
   @keyframes zonepulse { 50% { fill-opacity: .06; } }
   .flash { border-color: #38bdf8 !important; box-shadow: 0 0 0 3px rgba(56,189,248,.35) !important; }
@@ -81,10 +89,11 @@ const SCENARIO_UI = {
   night_loiter:  { label: 'Midnight Gate Loitering', short: 'Loitering', icon: 'moon-star' },
   normal_patrol: { label: 'Normal Daytime Patrol',   short: 'Patrol',    icon: 'sun' },
 };
+const PACE_MS = 1500;  // "Live Patrol": server-side delay between frames
 const SEVERITY = {
-  high:   { hex: '#f43f5e', text: 'text-rose-400',  dot: 'bg-rose-500 pulse-ring', edge: 'border-l-rose-500',  soft: 'bg-rose-500/10 text-rose-300 border-rose-500/30' },
-  medium: { hex: '#fbbf24', text: 'text-amber-400', dot: 'bg-amber-400',           edge: 'border-l-amber-400', soft: 'bg-amber-400/10 text-amber-300 border-amber-400/30' },
-  low:    { hex: '#22d3ee', text: 'text-cyan-400',  dot: 'bg-cyan-400',            edge: 'border-l-cyan-400',  soft: 'bg-cyan-400/10 text-cyan-300 border-cyan-400/30' },
+  high:   { rgb: '244,63,94', hex: '#f43f5e', text: 'text-rose-400',  dot: 'bg-rose-500 pulse-ring', edge: 'border-l-rose-500',  soft: 'bg-rose-500/10 text-rose-300 border-rose-500/30' },
+  medium: { rgb: '251,191,36', hex: '#fbbf24', text: 'text-amber-400', dot: 'bg-amber-400',           edge: 'border-l-amber-400', soft: 'bg-amber-400/10 text-amber-300 border-amber-400/30' },
+  low:    { rgb: '34,211,238', hex: '#22d3ee', text: 'text-cyan-400',  dot: 'bg-cyan-400',            edge: 'border-l-cyan-400',  soft: 'bg-cyan-400/10 text-cyan-300 border-cyan-400/30' },
 };
 const RULES = { after_hours: 'After-hours presence', loitering: 'Loitering', repeat_vehicle: 'Repeat vehicle' };
 const COMMANDS = { hover: 'Hover', track: 'Track', capture_plate: 'Capture plate' };
@@ -135,12 +144,15 @@ function commandCenter() {
   let pollTimer = null;
   let toastTimer = null;
   let flashTimer = null;
+  let fresh = new Set();    // alert ids announced over SSE, pulsed once their card is up to date
+  let pulseTimers = {};
 
   return {
     SEVERITY, RULES, COMMANDS, OBJECT_ICONS, SCENARIO_UI,
     health: null, offline: false,
     scenarios: [], suggested: [],
     run: null, launching: null, notice: '',
+    paced: false, skipping: false, pulsing: {},
     frames: [], allFrames: [], live: {}, latest: null, heading: 0, trail: [],
     filters: { q: '', object: '', zone: '', from: '', to: '' }, searching: false,
     alerts: [], severity: 'all', acking: {},
@@ -184,29 +196,66 @@ function commandCenter() {
     async launch(scenarioId) {
       if (this.launching) return;
       this.launching = scenarioId;
+      this.disconnect();  // never two live streams
       try {
         const form = new FormData();
         form.append('scenario_id', scenarioId);
+        const pace = this.paced ? PACE_MS : 0;
+        if (pace) form.append('pace_ms', pace);
         const started = await api('/api/runs', { method: 'POST', body: form });
-        this.attach(started.run_id, { mode: started.mode, status: started.status, source: scenarioId });
+        this.attach(started.run_id, { mode: started.mode, status: started.status, source: scenarioId, pace_ms: pace });
       } catch (error) {
         this.toast(`Launch failed: ${error.message}`);
+        if (this.running) this.connect(this.run.id, token);  // keep following the run still on screen
       } finally {
         this.launching = null;
       }
     },
 
-    reset() {
-      token += 1;
+    disconnect() {
       source?.close();
       source = null;
+    },
+
+    async skipToEnd() {
+      if (!this.run || this.skipping) return;
+      const mine = token;
+      this.skipping = true;
+      try {
+        await api(`/api/runs/${this.run.id}/finish`, { method: 'POST' });
+      } catch (error) {
+        if (mine !== token) return;
+        this.skipping = false;
+        this.toast(`Could not skip: ${error.message}`);
+      }
+    },
+
+    pulse() {
+      for (const alert of this.alerts) {
+        if (!fresh.delete(alert.id)) continue;
+        clearTimeout(pulseTimers[alert.id]);
+        delete this.pulsing[alert.id];
+        // Re-added on the next frame so an escalation restarts the animation.
+        requestAnimationFrame(() => {
+          this.pulsing[alert.id] = true;
+          pulseTimers[alert.id] = setTimeout(() => { delete this.pulsing[alert.id]; }, 2400);
+        });
+      }
+    },
+
+    reset() {
+      token += 1;
+      this.disconnect();
+      Object.values(pulseTimers).forEach(clearTimeout);
+      fresh = new Set();
+      pulseTimers = {};
       clearTimeout(refreshTimer);
       clearInterval(pollTimer);
       refreshTimer = pollTimer = null;
       Object.assign(this, {
         run: null, frames: [], allFrames: [], live: {}, latest: null, heading: 0, trail: [], alerts: [],
         messages: [], question: '', asking: false, inspectorId: null, highlightId: null,
-        severity: 'all', showLog: false, searching: false,
+        severity: 'all', showLog: false, searching: false, skipping: false, pulsing: {},
         filters: { q: '', object: '', zone: '', from: '', to: '' },
       });
     },
@@ -215,7 +264,7 @@ function commandCenter() {
       this.reset();
       const mine = token;
       this.run = { id, mode: known.mode || '', status: known.status || 'queued', source: known.source || '',
-                   summary: null, entities: [] };
+                   pace_ms: known.pace_ms || 0, summary: null, entities: [] };
       history.replaceState(null, '', `#run=${id}`);
       try {
         const run = await api(`/api/runs/${id}`);
@@ -237,9 +286,14 @@ function commandCenter() {
     },
 
     connect(id, mine) {
+      this.disconnect();
       source = new EventSource(`/api/runs/${id}/events`);
       source.addEventListener('frame', e => { if (mine === token) this.onFrame(JSON.parse(e.data), mine); });
-      source.addEventListener('alert', () => { if (mine === token) this.scheduleRefresh(mine); });
+      source.addEventListener('alert', e => {
+        if (mine !== token) return;
+        if (this.run.pace_ms) fresh.add(JSON.parse(e.data).data.alert_id);
+        this.scheduleRefresh(mine);
+      });
       source.onerror = () => { if (mine === token) this.syncRun(mine); };  // also fires when the stream ends
     },
 
@@ -289,6 +343,7 @@ function commandCenter() {
         if (mine !== token) return;
         this.allFrames = frames.frames;
         this.alerts = alerts.alerts;
+        this.pulse();
         if (!this.filtered) this.frames = frames.frames;
         // Free-text queries are not re-run per frame: in live mode each one spends an embedding call.
         else if (!this.filters.q.trim()) this.search();
@@ -301,6 +356,8 @@ function commandCenter() {
     get scenario() { return this.scenarios.find(s => s.id === this.run?.source); },
     get expected() { return this.run?.mode === 'replay' ? this.scenario?.frame_count || 0 : 0; },
     get received() { return this.allFrames.length; },
+    get streaming() { return this.running && this.run.pace_ms > 0; },
+    get streamedCount() { return Object.keys(this.live).length; },
     scenarioUi(s) { return SCENARIO_UI[s.id] || { label: s.name, short: s.name, icon: 'radio' }; },
 
     // ---------------------------------------------------------------- search
@@ -597,7 +654,7 @@ function commandCenter() {
 <div x-data="commandCenter" x-cloak @keydown.window="onKey($event)" x-init="document.getElementById('boot')?.remove()">
 
 <!-- =============================== TOP COMMAND BAR =============================== -->
-<header class="sticky top-0 z-30 h-14 border-b hair bg-obsidian/90 backdrop-blur flex items-center gap-3 px-3 sm:px-4">
+<header class="sticky top-0 z-30 min-h-[3.5rem] lg:h-14 py-2 lg:py-0 border-b hair bg-obsidian/90 backdrop-blur flex flex-wrap lg:flex-nowrap items-center gap-x-3 gap-y-2 px-3 sm:px-4">
   <div class="flex items-center gap-2.5 shrink-0">
     <svg viewBox="0 0 40 40" class="w-8 h-8" role="img" aria-label="Autonomous Security Analyst emblem">
       <path d="M20 2 36 11v18L20 38 4 29V11z" fill="#0D131F" stroke="#38bdf8" stroke-opacity=".55"/>
@@ -626,7 +683,7 @@ function commandCenter() {
   </div>
 
   <!-- active run pill -->
-  <div class="hidden lg:flex items-center gap-2 shrink-0 h-9 px-3 rounded-full border hair bg-panel text-[11px] font-mono">
+  <div class="hidden xl:flex items-center gap-2 shrink-0 h-9 px-3 rounded-full border hair bg-panel text-[11px] font-mono">
     <template x-if="!run"><span class="text-slate-500">NO ACTIVE RUN</span></template>
     <template x-if="run">
       <div class="flex items-center gap-2">
@@ -654,11 +711,19 @@ function commandCenter() {
       </button>
     </template>
   </nav>
+  <div class="order-last lg:order-none ml-auto lg:ml-0 shrink-0 h-8 flex items-center p-0.5 rounded-full border hair bg-panel text-[11px] font-medium" role="group" aria-label="Playback speed">
+    <button type="button" @click="paced = false" :aria-pressed="!paced" title="Play scenarios as fast as they process"
+            class="h-full px-2.5 rounded-full transition-all duration-200"
+            :class="paced ? 'text-slate-400 hover:text-white' : 'bg-slate-400/15 text-white'">Instant</button>
+    <button type="button" @click="paced = true" :aria-pressed="paced" title="Play scenarios at one frame every 1.5 seconds"
+            class="h-full px-2.5 rounded-full whitespace-nowrap transition-all duration-200"
+            :class="paced ? 'bg-emerald-400/15 text-emerald-300' : 'text-slate-400 hover:text-white'">Live<span class="lg:hidden xl:inline"> Patrol</span> (1.5s)</button>
+  </div>
   <button type="button" @click="drawer = 'upload'" class="shrink-0 h-8 flex items-center gap-1.5 px-3 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-[12px] font-semibold transition-all duration-200">
     <span class="w-3.5 h-3.5" x-icon="'upload'"></span><span class="hidden sm:inline">Upload Live Feed</span>
   </button>
   <button type="button" @click="drawer = 'arch'" aria-label="Architecture and scale" title="Architecture & scale"
-          class="shrink-0 h-8 w-8 grid place-items-center rounded-lg border hair bg-panel text-slate-400 hover:text-white hover:border-sky-400/40 transition-all duration-200">
+          class="order-last lg:order-none shrink-0 h-8 w-8 grid place-items-center rounded-lg border hair bg-panel text-slate-400 hover:text-white hover:border-sky-400/40 transition-all duration-200">
     <span class="w-4 h-4" x-icon="'network'"></span>
   </button>
 </header>
@@ -673,6 +738,23 @@ function commandCenter() {
         <span class="text-[10px] font-mono" :class="running ? 'text-emerald-400' : 'text-slate-500'"
               x-text="running ? '● TRACKING' : latest ? 'LAST KNOWN' : 'STANDBY'"></span>
       </div>
+      <template x-if="streaming">
+        <div class="mb-2 rounded-lg border border-emerald-400/30 bg-emerald-400/5 px-2.5 py-2 rise">
+          <div class="flex items-center justify-between gap-2">
+            <div class="flex items-center gap-2 min-w-0 text-[11px] font-mono font-semibold text-emerald-300" role="status">
+              <span class="w-1.5 h-1.5 shrink-0 rounded-full bg-emerald-400 animate-pulse"></span>
+              <span x-text="`STREAMING FRAME ${streamedCount}/${expected || '–'} • LIVE TELEMETRY`"></span>
+            </div>
+            <button type="button" @click="skipToEnd()" :disabled="skipping" title="Skip to End / Finish Now"
+                    class="shrink-0 flex items-center gap-1 rounded-md border hair bg-panel px-2 py-1 text-[11px] font-medium hover:border-sky-400/50 hover:text-sky-200 transition-all duration-200">
+              <span class="w-3 h-3" x-icon="'skip-forward'"></span><span x-text="skipping ? 'Finishing…' : 'Skip to End'"></span>
+            </button>
+          </div>
+          <div class="mt-1.5 h-1 rounded-full bg-slate-700/40 overflow-hidden">
+            <div class="h-full bg-emerald-400 transition-all duration-500" :style="`width:${expected ? streamedCount / expected * 100 : 0}%`"></div>
+          </div>
+        </div>
+      </template>
       <svg viewBox="0 0 400 300" class="w-full rounded-lg bg-[#080d16]" role="img"
            :aria-label="latest ? `Drone at ${latest.zone}` : 'Drone radar, standing by'">
         <defs>
@@ -691,8 +773,8 @@ function commandCenter() {
         <path class="sweep" d="M200 150 L345 150 A145 145 0 0 0 302.5 47.5 Z" fill="url(#beam)" x-show="running"/>
         <g x-html="zoneMarkup()"></g>
         <polyline fill="none" stroke="#38bdf8" stroke-opacity=".55" stroke-width="1.5" stroke-dasharray="4 4" :points="trail.join(' ')"/>
-        <g class="glide" :style="`transform: translate(${marker.x}px, ${marker.y}px)`">
-          <circle :r="telemetry ? 10 + telemetry.alt_m * 0.55 : 18" fill="none" stroke="#34d399" stroke-opacity=".45" stroke-dasharray="2 3"/>
+        <g class="glide drone" :class="streaming && 'glide-live'" :style="`transform: translate(${marker.x}px, ${marker.y}px)`">
+          <circle class="alt-ring" :r="telemetry ? 10 + telemetry.alt_m * 0.55 : 18" fill="none" stroke="#34d399" stroke-opacity=".45" stroke-dasharray="2 3"/>
           <g class="glide" :style="`transform: rotate(${heading}deg)`">
             <path d="M0 -13 L8 9 L0 4 L-8 9 Z" fill="#34d399" stroke="#06090F" stroke-width="1.5"/>
           </g>
@@ -906,7 +988,8 @@ function commandCenter() {
       <div class="flex-1 min-h-0 overflow-y-auto scroll p-2.5 space-y-2 max-h-[28rem] lg:max-h-none" aria-live="polite">
         <template x-for="a in shownAlerts" :key="a.id">
           <article class="rise rounded-lg border hair border-l-2 bg-obsidian/70 p-2.5 transition-all duration-200"
-                   :class="[SEVERITY[a.severity].edge, a.acknowledged && 'opacity-55']">
+                   :class="[SEVERITY[a.severity].edge, a.acknowledged && 'opacity-55', pulsing[a.id] && 'alert-pulse']"
+                   :style="`--pulse: ${SEVERITY[a.severity].rgb}`" :data-severity="a.severity">
             <div class="flex items-center gap-2">
               <span class="w-2 h-2 rounded-full shrink-0" :class="a.acknowledged ? 'bg-slate-500' : SEVERITY[a.severity].dot"></span>
               <span class="text-[10px] font-bold uppercase" :class="SEVERITY[a.severity].text" x-text="a.severity"></span>
