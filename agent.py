@@ -16,7 +16,7 @@ from typing import Literal
 
 import cv2
 import numpy as np
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 
 import db
 
@@ -37,14 +37,69 @@ MAX_WIDTH = 960
 
 VISIT_GAP_S = 600
 DWELL_GAP_S = 90
-COOLDOWN = timedelta(minutes=10)
-LOITER_NIGHT_S = 60
-LOITER_DAY_S = 300
 SEVERITY_RANK = {"low": 1, "medium": 2, "high": 3}
 
 QA_MAX_ROWS = 60
 
 _memory_lock = threading.Lock()
+
+
+# ----------------------------------------------------------------- alert policy
+
+POLICY_DEFAULTS = {
+    "after_hours_start": "22:00",
+    "after_hours_end": "05:00",
+    "night_loiter_s": 60,
+    "day_loiter_s": 300,
+    "repeat_visit_threshold": 2,
+    "cooldown_min": 10,
+}
+POLICY_BOUNDS = {
+    "night_loiter_s": (10, 600),
+    "day_loiter_s": (30, 1800),
+    "repeat_visit_threshold": (2, 10),
+    "cooldown_min": (1, 60),
+}
+_HHMM = r"^([01][0-9]|2[0-3]):[0-5][0-9]$"
+# Server-wide and held in memory: a restart restores the defaults. Replaced whole, never mutated,
+# so a reader always sees one consistent policy.
+_policy = dict(POLICY_DEFAULTS)
+_policy_lock = threading.Lock()
+
+
+def _bounded(name):
+    low, high = POLICY_BOUNDS[name]
+    return Field(None, ge=low, le=high)
+
+
+class PolicyUpdate(BaseModel):
+    """A partial update. `reset` restores the defaults before any other value is applied."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    reset: bool = False
+    after_hours_start: str | None = Field(None, pattern=_HHMM)
+    after_hours_end: str | None = Field(None, pattern=_HHMM)
+    night_loiter_s: int | None = _bounded("night_loiter_s")
+    day_loiter_s: int | None = _bounded("day_loiter_s")
+    repeat_visit_threshold: int | None = _bounded("repeat_visit_threshold")
+    cooldown_min: int | None = _bounded("cooldown_min")
+
+
+def get_policy():
+    return dict(_policy)
+
+
+def update_policy(update):
+    """Apply a PolicyUpdate to the active policy and return it."""
+    global _policy
+    with _policy_lock:
+        merged = dict(POLICY_DEFAULTS if update.reset else _policy)
+        merged.update(update.model_dump(exclude={"reset"}, exclude_none=True))
+        if merged["after_hours_start"] == merged["after_hours_end"]:
+            raise ValueError("after_hours_start and after_hours_end must differ")
+        _policy = merged
+    return dict(merged)
 
 
 # -------------------------------------------------------------------- scenarios
@@ -447,48 +502,57 @@ def known_digest(scope):
 
 # ----------------------------------------------------------------- alert engine
 
-def is_night(moment):
-    return moment.hour >= 22 or moment.hour < 5
+def is_night(moment, policy=None):
+    """Inside the curfew window: start inclusive, end exclusive, wrapping midnight if start > end."""
+    policy = policy or _policy
+    now = f"{moment:%H:%M}"
+    start, end = policy["after_hours_start"], policy["after_hours_end"]
+    if start > end:
+        return now >= start or now < end
+    return start <= now < end
 
 
-def evaluate(obj_type, moment, dwell_s, visit_number):
+def evaluate(obj_type, moment, dwell_s, visit_number, policy=None):
     """The most severe rule that fires, as (rule, severity), or None."""
+    policy = policy or _policy
     vehicle = obj_type in db.VEHICLES
     if not (vehicle or obj_type == "person"):
         return None
-    night = is_night(moment)
-    if dwell_s >= (LOITER_NIGHT_S if night else LOITER_DAY_S):
+    night = is_night(moment, policy)
+    if dwell_s >= policy["night_loiter_s" if night else "day_loiter_s"]:
         return "loitering", "high"
     if night:
         return "after_hours", "medium"
-    if vehicle and visit_number >= 2:
+    if vehicle and visit_number >= policy["repeat_visit_threshold"]:
         return "repeat_vehicle", "low"
     return None
 
 
-def _alert_text(rule, label, zone, moment, dwell_s, visit_number, altitude):
+def _alert_text(rule, label, zone, moment, dwell_s, visit_number, altitude, policy):
     at = f"{label} at {zone} at {moment:%H:%M}"
     if rule == "loitering":
         return (f"{at}: loitering for {dwell_s:.0f} s. Recommended: hover at 15 m with spotlight.",
                 {"command": "hover", "zone": zone, "altitude_m": 15, "spotlight": True})
     if rule == "after_hours":
-        return (f"{at}: after-hours presence (22:00-05:00). Recommended: hover at 25 m and track.",
+        window = f"{policy['after_hours_start']}-{policy['after_hours_end']}"
+        return (f"{at}: after-hours presence ({window}). Recommended: hover at 25 m and track.",
                 {"command": "track", "zone": zone, "altitude_m": 25, "spotlight": False})
     return (f"{at}: visit number {visit_number} today. Recommended: capture the plate.",
             {"command": "capture_plate", "zone": zone, "altitude_m": altitude, "spotlight": False})
 
 
-def raise_alert(conn, run_id, frame_id, entity_id, zone, ts, rule, severity, message, action):
-    """Deduplicate on entity + zone for 10 min; a higher severity escalates the same alert.
+def raise_alert(conn, run_id, frame_id, entity_id, zone, ts, rule, severity, message, action, policy=None):
+    """Deduplicate on entity + zone for the cooldown; a higher severity escalates the same alert.
 
     Returns the SSE alert payload when an alert is new or escalated, else None.
     """
     moment = datetime.fromisoformat(ts)
-    until = (moment + COOLDOWN).isoformat()
+    cooldown = timedelta(minutes=(policy or _policy)["cooldown_min"])
+    until = (moment + cooldown).isoformat()
     existing = conn.execute(
         "SELECT * FROM alerts WHERE entity_id=? AND zone=? AND julianday(cooldown_until) > julianday(?) "
         "AND julianday(ts) - julianday(?) < ? ORDER BY id DESC LIMIT 1",
-        (entity_id, zone, ts, ts, COOLDOWN.total_seconds() / 86400)).fetchone()
+        (entity_id, zone, ts, ts, cooldown.total_seconds() / 86400)).fetchone()
     if existing is None:
         alert_id = conn.execute(
             "INSERT INTO alerts(run_id,frame_id,entity_id,rule,severity,zone,ts,message,action,cooldown_until) "
@@ -518,6 +582,7 @@ def ingest_frame(conn, run_id, scope, index, frame, seen, vector, embed_model):
     """Memory, rules and indexing for one perceived frame. Returns its SSE events."""
     ts, zone, telemetry = frame["ts"], frame["zone"], frame["telemetry"]
     moment = datetime.fromisoformat(ts)
+    policy = get_policy()  # read per frame, so a change applies at once but never mid-frame
     conn.execute("INSERT OR IGNORE INTO telemetry VALUES(?,?,?,?,?,?,?,?)",
                  (run_id, ts, telemetry["lat"], telemetry["lon"], telemetry["alt_m"],
                   telemetry["heading"], telemetry["battery"], zone))
@@ -552,11 +617,11 @@ def ingest_frame(conn, run_id, scope, index, frame, seen, vector, embed_model):
             item["bbox"] = bbox
         items.append(item)
 
-        fired = evaluate(obj.type, moment, dwell, number)
+        fired = evaluate(obj.type, moment, dwell, number, policy)
         if fired:
             message, action = _alert_text(fired[0], entity["label"], zone, moment, dwell, number,
-                                          telemetry["alt_m"])
-            alert = raise_alert(conn, run_id, frame_id, entity["id"], zone, ts, *fired, message, action)
+                                          telemetry["alt_m"], policy)
+            alert = raise_alert(conn, run_id, frame_id, entity["id"], zone, ts, *fired, message, action, policy)
             if alert:
                 alerts.append(alert)
 

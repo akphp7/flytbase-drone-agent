@@ -131,7 +131,7 @@ def test_dashboard_is_served_and_matches_the_api(server):
     page = response.text
     assert page == (ROOT / "static" / "index.html").read_text(encoding="utf-8")
     for used in ("/healthz", "/api/scenarios", "/api/runs", "/events", "/api/frames", "/api/alerts", "/ack",
-                 "/api/ask", "addEventListener('frame'", "addEventListener('alert'"):
+                 "/api/ask", "/api/policies", "addEventListener('frame'", "addEventListener('alert'"):
         assert used in page, used
     for scenario in agent.load_scenarios()["scenarios"]:
         assert scenario["id"] in page
@@ -294,6 +294,111 @@ def test_pace_is_clamped_and_can_be_skipped(server):
     assert wait_done(server, slow)["status"] == "done"  # within 10 s; five 3 s gaps would take 15 s
     assert len([e for e in read_events(server, slow) if e["event"] == "frame"]) == 6
     assert server.post("/api/runs/nope/finish").status_code == 404
+
+
+# ----------------------------------------------------------------- alert policy
+
+DEFAULT_POLICY = {"after_hours_start": "22:00", "after_hours_end": "05:00", "night_loiter_s": 60,
+                  "day_loiter_s": 300, "repeat_visit_threshold": 2, "cooldown_min": 10}
+
+
+@pytest.fixture
+def policy(server):
+    """Post policy changes to the shared server; the defaults come back afterwards."""
+    def post(**changes):
+        response = server.post("/api/policies", json=changes)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    try:
+        yield post
+    finally:
+        post(reset=True)
+
+
+def test_policy_defaults_update_and_reset(server, policy):
+    body = server.get("/api/policies").json()
+    assert body["policy"] == body["defaults"] == DEFAULT_POLICY and body["custom"] is False
+    assert body["bounds"] == {"night_loiter_s": [10, 600], "day_loiter_s": [30, 1800],
+                              "repeat_visit_threshold": [2, 10], "cooldown_min": [1, 60]}
+
+    changed = policy(night_loiter_s=20)
+    assert changed["policy"] == {**DEFAULT_POLICY, "night_loiter_s": 20} and changed["custom"] is True
+    changed = policy(after_hours_start="23:30")  # partial: earlier changes stay
+    assert changed["policy"]["night_loiter_s"] == 20 and changed["policy"]["after_hours_start"] == "23:30"
+    assert server.get("/api/policies").json() == changed
+
+    restored = policy(reset=True)
+    assert restored["policy"] == DEFAULT_POLICY and restored["custom"] is False
+    assert server.get("/api/policies").json()["policy"] == DEFAULT_POLICY
+
+
+def test_policy_bounds_are_enforced(server, policy):
+    for name, (low, high) in agent.POLICY_BOUNDS.items():
+        assert policy(**{name: low})["policy"][name] == low
+        assert policy(**{name: high})["policy"][name] == high
+    before = policy(reset=True)
+    bad = [{name: value} for name, (low, high) in agent.POLICY_BOUNDS.items() for value in (low - 1, high + 1)]
+    bad += [{"night_loiter_s": "30"}, {"night_loiter_s": 30.5}, {"cooldown_min": True},
+            {"after_hours_start": "24:00"}, {"after_hours_end": "5:00"}, {"after_hours_end": "05:60"},
+            {"after_hours_start": "05:00"},  # equal to the end
+            {"night_loiter": 30},  # unknown key
+            {"night_loiter_s": 30, "cooldown_min": 0}]  # one bad value rejects the whole update
+    for body in bad:
+        assert server.post("/api/policies", json=body).status_code == 422, body
+    assert server.get("/api/policies").json() == before
+
+
+def test_repeat_threshold_suppresses_the_f150_alert(server, policy):
+    policy(repeat_visit_threshold=3)
+    run = play(server, "f150_repeat")
+    assert alerts_of(server, run.id) == [] and "No alerts." in run.run["summary"]
+    assert [e["visit_count"] for e in run.run["entities"] if e["type"] == "truck"] == [2]  # still counted
+    policy(reset=True)
+    [alert] = alerts_of(server, play(server, "f150_repeat").id)
+    assert (alert["rule"], alert["severity"]) == ("repeat_vehicle", "low")
+
+
+def test_night_loiter_threshold_changes_when_the_alert_escalates(server, policy):
+    def raised():
+        run = play(server, "night_loiter")
+        return [(e["ts"][11:19], e["data"]["severity"]) for e in run.events if e["event"] == "alert"]
+
+    policy(night_loiter_s=20)
+    assert raised() == [("00:00:00", "medium"), ("00:00:20", "high")]
+    policy(night_loiter_s=600)
+    assert raised() == [("00:00:00", "medium")]
+    policy(reset=True)
+    assert raised() == [("00:00:00", "medium"), ("00:01:00", "high")]
+
+
+def test_day_loiter_threshold(server, policy):
+    policy(day_loiter_s=30)  # the F150 stays 40 s per visit
+    rows = alert_rows(server, play(server, "f150_repeat"))
+    assert [(label, rule, severity) for label, _, rule, severity, _ in rows] == [
+        ("Blue Ford F150", "loitering", "high"), ("Blue Ford F150", "loitering", "high")]
+
+
+def test_curfew_window(server, policy):
+    policy(after_hours_start="08:00", after_hours_end="09:00")  # does not wrap midnight
+    [alert, *_] = sorted(alerts_of(server, play(server, "f150_repeat").id), key=lambda a: a["id"])
+    assert (alert["rule"], alert["severity"], alert["ts"][11:16]) == ("after_hours", "medium", "08:12")
+    assert "after-hours presence (08:00-09:00)" in alert["message"]
+
+    window = {**DEFAULT_POLICY, "after_hours_start": "23:30", "after_hours_end": "00:30"}
+    for hour, minute, inside in ((23, 29, False), (23, 30, True), (0, 29, True), (0, 30, False), (12, 0, False)):
+        assert agent.is_night(datetime(2026, 1, 1, hour, minute), window) is inside, (hour, minute)
+
+
+def test_cooldown_controls_alert_merging(server, policy):
+    def rows():
+        return [(a["severity"], a["occurrences"])
+                for a in sorted(alerts_of(server, play(server, "night_loiter").id), key=lambda a: a["id"])]
+
+    policy(night_loiter_s=600, cooldown_min=1)  # five sightings, 20 s apart, all medium
+    assert rows() == [("medium", 3), ("medium", 2)]
+    policy(cooldown_min=10)
+    assert rows() == [("medium", 5)]
 
 
 # ---------------------------------------------------------- multi-incident scenarios

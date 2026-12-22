@@ -122,6 +122,12 @@ const SCENARIO_UI = {
   perimeter_breach: { label: 'Perimeter Breach & Multi-Entity', short: 'Breach', icon: 'siren' },
 };
 const PACE_MS = 1500;  // "Live Patrol": server-side delay between frames
+const POLICY_FIELDS = [
+  { key: 'night_loiter_s', label: 'Night loitering', unit: 's', step: 1, help: 'Dwell inside the curfew window that raises a high alert.' },
+  { key: 'day_loiter_s', label: 'Day loitering', unit: 's', step: 1, help: 'Dwell outside the curfew window that raises a high alert.' },
+  { key: 'repeat_visit_threshold', label: 'Repeat vehicle trigger', unit: 'visits/day', step: 1, help: 'The visit number that raises a low alert.' },
+  { key: 'cooldown_min', label: 'Alert cooldown', unit: 'min', step: 1, help: 'Repeats on the same entity and zone merge into one alert.' },
+];
 const SEVERITY = {
   high:   { rgb: '244,63,94', hex: '#f43f5e', text: 'text-rose-400',  dot: 'bg-rose-500 pulse-ring', edge: 'border-l-rose-500',  soft: 'bg-rose-500/10 text-rose-300 border-rose-500/30' },
   medium: { rgb: '251,191,36', hex: '#fbbf24', text: 'text-amber-400', dot: 'bg-amber-400',           edge: 'border-l-amber-400', soft: 'bg-amber-400/10 text-amber-300 border-amber-400/30' },
@@ -148,7 +154,9 @@ async function api(path, options) {
   const response = await fetch(path, options);
   const body = await response.json().catch(() => null);
   if (!response.ok) {
-    const detail = body && typeof body.detail === 'string' ? body.detail : `request failed (${response.status})`;
+    const detail = body && typeof body.detail === 'string' ? body.detail
+      : Array.isArray(body?.detail) ? body.detail.map(e => `${e.loc?.at(-1)}: ${e.msg}`).join('; ')
+      : `request failed (${response.status})`;
     throw Object.assign(new Error(detail), { status: response.status });
   }
   return body;
@@ -181,11 +189,14 @@ function commandCenter() {
   let pollTimer = null;
   let toastTimer = null;
   let flashTimer = null;
+  let policySeq = 0;        // drops a policy read that a later save has overtaken
   let fresh = new Set();    // alert ids announced over SSE, pulsed once their card is up to date
   let pulseTimers = {};
 
   return {
-    SEVERITY, RULES, COMMANDS, OBJECT_ICONS, SCENARIO_UI,
+    SEVERITY, RULES, COMMANDS, OBJECT_ICONS, SCENARIO_UI, POLICY_FIELDS,
+    policy: null, policyDefaults: null, policyBounds: {}, policyCustom: false,
+    policyForm: null, policyBusy: false, policyError: '', policyNote: '',
     health: null, offline: false,
     scenarios: [], suggested: [],
     run: null, launching: null, notice: '',
@@ -201,7 +212,9 @@ function commandCenter() {
     async init() {
       this.upload.startAt = this.nowLocal();
       this.pollHealth();
-      setInterval(() => this.pollHealth(), 15000);
+      this.loadPolicy();
+      // The policy is server-wide, so another tab or a restart can change it.
+      setInterval(() => { this.pollHealth(); this.loadPolicy(); }, 15000);
       try {
         const data = await api('/api/scenarios');
         this.scenarios = data.scenarios;
@@ -226,6 +239,87 @@ function commandCenter() {
       this.notice = message;
       clearTimeout(toastTimer);
       toastTimer = setTimeout(() => { this.notice = ''; }, 6000);
+    },
+
+    // ---------------------------------------------------------------- alert policy
+
+    applyPolicy(data) {
+      this.policy = data.policy;
+      this.policyDefaults = data.defaults;
+      this.policyBounds = data.bounds;
+      this.policyCustom = data.custom;
+    },
+
+    async loadPolicy() {
+      const seq = ++policySeq;
+      try {
+        const data = await api('/api/policies');
+        if (seq === policySeq) this.applyPolicy(data);
+        return true;
+      } catch {
+        return false;  // the health LED reports an unreachable backend
+      }
+    },
+
+    // The form is never nulled once filled: its fields stay bound while the drawer is hidden.
+    async openPolicy() {
+      Object.assign(this, { drawer: 'policy', policyError: '', policyNote: '' });
+      const shown = JSON.stringify(this.policy);
+      if (this.policy) this.policyForm = { ...this.policy };
+      if (!await this.loadPolicy() && !this.policy) this.policyError = 'Could not load the active policy.';
+      // Take the fresh values unless the operator has started editing meanwhile.
+      if (this.policy && (!this.policyForm || JSON.stringify(this.policyForm) === shown)) {
+        this.policyForm = { ...this.policy };
+      }
+    },
+
+    fieldError(key) {
+      const [low, high] = this.policyBounds[key];
+      const value = this.policyForm[key];
+      return Number.isInteger(value) && value >= low && value <= high ? '' : `Enter a whole number from ${low} to ${high}.`;
+    },
+    get curfewError() {
+      const { after_hours_start: start, after_hours_end: end } = this.policyForm;
+      if (!start || !end) return 'Set both a start and an end time.';
+      return start === end ? 'Start and end must differ.' : '';
+    },
+    get policyValid() {
+      return !!this.policyForm && !this.curfewError && POLICY_FIELDS.every(f => !this.fieldError(f.key));
+    },
+    get rerunId() { return this.run?.mode === 'replay' ? this.run.source : ''; },
+
+    async postPolicy(body) {
+      this.policyBusy = true;
+      this.policyError = this.policyNote = '';
+      try {
+        const data = await api('/api/policies', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+        policySeq += 1;
+        this.applyPolicy(data);
+        this.policyForm = { ...data.policy };
+        return true;
+      } catch (error) {
+        this.policyError = `Could not save: ${error.message}`;
+        return false;
+      } finally {
+        this.policyBusy = false;
+      }
+    },
+
+    async savePolicy() {
+      if (!this.policyValid || this.policyBusy || this.launching) return;
+      const scenarioId = this.rerunId;
+      if (!await this.postPolicy(this.policyForm)) return;
+      if (!scenarioId) { this.policyNote = 'Saved. It applies to the next run.'; return; }
+      this.drawer = null;
+      await this.launch(scenarioId);
+    },
+
+    async resetPolicy() {
+      if (this.policyBusy) return;
+      if (await this.postPolicy({ reset: true })) {
+        this.policyNote = this.rerunId ? 'Defaults restored. Re-run to see them applied.' : 'Defaults restored.';
+      }
     },
 
     // ---------------------------------------------------------------- run lifecycle
@@ -767,6 +861,12 @@ function commandCenter() {
   <button type="button" @click="drawer = 'upload'" class="shrink-0 h-8 flex items-center gap-1.5 px-3 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-[12px] font-semibold transition-all duration-200">
     <span class="w-3.5 h-3.5" x-icon="'upload'"></span><span class="hidden sm:inline">Upload Live Feed</span>
   </button>
+  <button type="button" @click="openPolicy()" data-testid="policy-toggle" title="Guardrail policy tuner"
+          :aria-label="policyCustom ? 'Policies, custom thresholds active' : 'Policies'"
+          class="order-last lg:order-none relative shrink-0 h-8 min-w-[2rem] flex items-center justify-center gap-1.5 px-2 rounded-lg border hair bg-panel text-[12px] font-medium text-slate-400 hover:text-white hover:border-sky-400/40 transition-all duration-200">
+    <span class="w-4 h-4 shrink-0" x-icon="'sliders-horizontal'"></span><span class="hidden min-[480px]:inline lg:hidden 2xl:inline">Policies</span>
+    <span x-show="policyCustom" data-testid="policy-badge" class="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-amber-400 ring-2 ring-obsidian" title="Custom thresholds active"></span>
+  </button>
   <button type="button" @click="drawer = 'arch'" aria-label="Architecture and scale" title="Architecture & scale"
           class="order-last lg:order-none shrink-0 h-8 w-8 grid place-items-center rounded-lg border hair bg-panel text-slate-400 hover:text-white hover:border-sky-400/40 transition-all duration-200">
     <span class="w-4 h-4" x-icon="'network'"></span>
@@ -1189,6 +1289,71 @@ function commandCenter() {
   </form>
 </aside>
 
+<aside x-show="drawer === 'policy'" x-transition:enter="transition duration-200" x-transition:enter-start="translate-x-full" x-transition:leave="transition duration-200" x-transition:leave-end="translate-x-full"
+       class="fixed inset-y-0 right-0 z-50 w-full max-w-md bg-panel border-l hair flex flex-col" role="dialog" aria-modal="true" aria-label="Guardrail policies" data-testid="policy-drawer">
+  <div class="h-14 px-4 flex items-center justify-between border-b hair shrink-0">
+    <h2 class="text-sm font-semibold flex items-center gap-2"><span class="w-4 h-4 text-amber-400" x-icon="'sliders-horizontal'"></span>Guardrail Policies
+      <span x-show="policyCustom" class="rounded border border-amber-400/30 bg-amber-400/10 px-1.5 py-px text-[10px] font-medium text-amber-300">custom</span>
+    </h2>
+    <button type="button" @click="drawer = null" aria-label="Close" class="w-6 h-6 p-1 text-slate-400 hover:text-white"><span class="block w-4 h-4" x-icon="'x'"></span></button>
+  </div>
+  <div x-show="!policyForm" class="p-4 space-y-3">
+    <p x-show="policyError" class="text-[12px] text-rose-400" role="alert" x-text="policyError"></p>
+    <div x-show="!policyError" class="space-y-3" aria-label="Loading policy"><div class="skeleton h-16"></div><div class="skeleton h-16"></div><div class="skeleton h-16"></div></div>
+  </div>
+  <template x-if="policyForm">
+    <form class="flex-1 min-h-0 flex flex-col" @submit.prevent="savePolicy()" novalidate>
+      <div class="flex-1 overflow-y-auto scroll p-4 space-y-3">
+        <p class="text-[12px] text-slate-400">Deterministic rules only: the vision model is not affected. Changes apply to every user of this server and reset when it restarts.</p>
+        <fieldset class="rounded-lg border hair bg-obsidian/70 p-3">
+          <legend class="sr-only">After-hours curfew window</legend>
+          <div class="text-[12px] font-semibold">After-hours curfew window</div>
+          <p class="text-[11px] text-slate-500">Any person or vehicle inside it raises a medium alert. It also sets which loitering limit applies.</p>
+          <div class="mt-2 grid grid-cols-2 gap-3">
+            <label class="block"><span class="label">Start</span>
+              <input type="time" x-model="policyForm.after_hours_start" name="after_hours_start" class="field w-full mt-1 font-mono"></label>
+            <label class="block"><span class="label">End</span>
+              <input type="time" x-model="policyForm.after_hours_end" name="after_hours_end" class="field w-full mt-1 font-mono"></label>
+          </div>
+          <p x-show="curfewError" class="mt-1.5 text-[11px] text-rose-400" role="alert" x-text="curfewError"></p>
+          <p class="mt-1.5 text-[10px] font-mono text-slate-600" x-text="`default ${policyDefaults.after_hours_start}–${policyDefaults.after_hours_end}`"></p>
+        </fieldset>
+        <template x-for="f in POLICY_FIELDS" :key="f.key">
+          <div class="rounded-lg border bg-obsidian/70 p-3" :class="policyForm[f.key] === policyDefaults[f.key] ? 'hair' : 'border-amber-400/35'">
+            <div class="flex items-start justify-between gap-3">
+              <div class="min-w-0">
+                <label :for="'policy-' + f.key" class="block text-[12px] font-semibold" x-text="f.label"></label>
+                <p class="text-[11px] text-slate-500" x-text="f.help"></p>
+              </div>
+              <div class="shrink-0 flex items-center gap-1.5">
+                <input type="number" :id="'policy-' + f.key" :name="f.key" x-model.number="policyForm[f.key]" inputmode="numeric"
+                       :min="policyBounds[f.key][0]" :max="policyBounds[f.key][1]" :step="f.step" class="field w-20 font-mono text-right">
+                <span class="w-16 text-[11px] text-slate-500" x-text="f.unit"></span>
+              </div>
+            </div>
+            <input type="range" x-model.number="policyForm[f.key]" :min="policyBounds[f.key][0]" :max="policyBounds[f.key][1]" :step="f.step"
+                   :aria-label="f.label + ' slider'" class="mt-2 w-full accent-sky-400">
+            <p x-show="fieldError(f.key)" class="text-[11px] text-rose-400" role="alert" x-text="fieldError(f.key)"></p>
+            <p class="text-[10px] font-mono text-slate-600" x-text="`default ${policyDefaults[f.key]} · range ${policyBounds[f.key][0]}–${policyBounds[f.key][1]}`"></p>
+          </div>
+        </template>
+      </div>
+      <div class="p-4 border-t hair shrink-0 space-y-2">
+        <p x-show="policyError" class="text-[12px] text-rose-400" role="alert" x-text="policyError"></p>
+        <p x-show="policyNote" class="text-[12px] text-emerald-300" role="status" x-text="policyNote"></p>
+        <p x-show="!rerunId" class="text-[11px] text-slate-500">No scenario is loaded, so there is nothing to re-run.</p>
+        <div class="flex flex-wrap gap-2">
+          <button type="button" @click="resetPolicy()" :disabled="policyBusy" data-testid="policy-reset"
+                  class="rounded-lg border hair bg-obsidian px-3 py-2.5 text-[12px] font-medium text-slate-300 hover:text-white hover:border-sky-400/40 transition-all duration-200">Reset Defaults</button>
+          <button type="submit" :disabled="!policyValid || policyBusy || launching !== null" data-testid="policy-save"
+                  class="flex-1 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-[13px] font-semibold px-3 py-2.5 transition-all duration-200"
+                  x-text="rerunId ? 'Save & Re-Run Current Scenario' : 'Save Policy'"></button>
+        </div>
+      </div>
+    </form>
+  </template>
+</aside>
+
 <aside x-show="drawer === 'arch'" x-transition:enter="transition duration-200" x-transition:enter-start="translate-x-full" x-transition:leave="transition duration-200" x-transition:leave-end="translate-x-full"
        class="fixed inset-y-0 right-0 z-50 w-full max-w-lg bg-panel border-l hair flex flex-col" role="dialog" aria-modal="true" aria-label="Architecture and scale">
   <div class="h-14 px-4 flex items-center justify-between border-b hair shrink-0">
@@ -1225,12 +1390,12 @@ function commandCenter() {
       <table class="mt-2 w-full text-[12px]">
         <thead class="text-left text-slate-500"><tr><th class="py-1 font-medium">Rule</th><th class="font-medium">Trigger</th><th class="font-medium">Severity</th><th class="font-medium">Action</th></tr></thead>
         <tbody class="divide-y divide-slate-400/10">
-          <tr><td class="py-1.5">After-hours</td><td class="font-mono text-[11px]">person/vehicle 22:00–05:00</td><td class="text-amber-400">medium</td><td>Hover 25 m, track</td></tr>
-          <tr><td class="py-1.5">Loitering</td><td class="font-mono text-[11px]">≥ 60 s night · ≥ 300 s day</td><td class="text-rose-400">high</td><td>Hover 15 m, spotlight</td></tr>
-          <tr><td class="py-1.5">Repeat vehicle</td><td class="font-mono text-[11px]">2nd visit that day</td><td class="text-cyan-400">low</td><td>Capture plate</td></tr>
+          <tr><td class="py-1.5">After-hours</td><td class="font-mono text-[11px]" x-text="`person/vehicle ${policy?.after_hours_start ?? '—'}–${policy?.after_hours_end ?? '—'}`"></td><td class="text-amber-400">medium</td><td>Hover 25 m, track</td></tr>
+          <tr><td class="py-1.5">Loitering</td><td class="font-mono text-[11px]" x-text="`≥ ${policy?.night_loiter_s ?? '—'} s night · ≥ ${policy?.day_loiter_s ?? '—'} s day`"></td><td class="text-rose-400">high</td><td>Hover 15 m, spotlight</td></tr>
+          <tr><td class="py-1.5">Repeat vehicle</td><td class="font-mono text-[11px]" x-text="`visit ${policy?.repeat_visit_threshold ?? '—'}+ that day`"></td><td class="text-cyan-400">low</td><td>Capture plate</td></tr>
         </tbody>
       </table>
-      <p class="mt-2 text-[11px] text-slate-500 font-mono">Dedup entity+zone 10 min · new visit after 10 min gap · dwell counts gaps ≤ 90 s</p>
+      <p class="mt-2 text-[11px] text-slate-500 font-mono" x-text="`Dedup entity+zone ${policy?.cooldown_min ?? '—'} min · new visit after 10 min gap · dwell counts gaps ≤ 90 s`"></p>
     </div>
     <div>
       <h3 class="label">Scale path to 500+ docked drones <span class="ml-1 normal-case tracking-normal text-amber-400">proposed, not built</span></h3>

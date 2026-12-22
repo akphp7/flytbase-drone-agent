@@ -193,19 +193,22 @@ requirements.txt
 
 ## 4. Endpoints
 
-| Method | Path                     | Purpose                                                                   |
-| ------ | ------------------------ | ------------------------------------------------------------------------- |
-| GET    | `/`                      | Dashboard                                                                 |
-| GET    | `/healthz`               | Health, live-mode availability                                            |
-| GET    | `/api/scenarios`         | Built-in scenarios                                                        |
-| POST   | `/api/runs`              | Multipart: `scenario_id`, or `files[]` + `start_at` + `zone`; returns 202 |
-| GET    | `/api/runs/{id}`         | Status, summary, entities                                                 |
-| GET    | `/api/runs/{id}/events`  | SSE stream                                                                |
-| GET    | `/api/frames`            | `run_id`, `q`, `object`, `zone`, `from`, `to`                             |
-| GET    | `/api/frames/{id}/image` | Keyframe                                                                  |
-| GET    | `/api/alerts`            | `run_id`, `severity`                                                      |
-| POST   | `/api/alerts/{id}/ack`   | Acknowledge                                                               |
-| POST   | `/api/ask`               | `{run_id, question}` → `{answer, citations[]}`                            |
+| Method | Path                     | Purpose                                                                                        |
+| ------ | ------------------------ | ---------------------------------------------------------------------------------------------- |
+| GET    | `/`                      | Dashboard                                                                                      |
+| GET    | `/healthz`               | Health, live-mode availability                                                                 |
+| GET    | `/api/scenarios`         | Built-in scenarios                                                                             |
+| POST   | `/api/runs`              | Multipart: `scenario_id` + optional `pace_ms`, or `files[]` + `start_at` + `zone`; returns 202 |
+| GET    | `/api/runs/{id}`         | Status, summary, `pace_ms`, entities                                                           |
+| GET    | `/api/runs/{id}/events`  | SSE stream                                                                                     |
+| POST   | `/api/runs/{id}/finish`  | Stop pacing and process the remaining frames at once; returns 202                              |
+| GET    | `/api/frames`            | `run_id`, `q`, `object`, `zone`, `from`, `to`                                                  |
+| GET    | `/api/frames/{id}/image` | Keyframe                                                                                       |
+| GET    | `/api/alerts`            | `run_id`, `severity`                                                                           |
+| POST   | `/api/alerts/{id}/ack`   | Acknowledge                                                                                    |
+| POST   | `/api/ask`               | `{run_id, question}` → `{answer, citations[]}`                                                 |
+
+**Paced playback.** `pace_ms` (default 0, clamped to 0–3000) applies to replay runs only: that many milliseconds pass between one frame's events and the next, replacing the default replay delay (`REPLAY_DELAY_S`, 0.3 s), which still applies at 0. It is held in memory, not in the schema, so it reads 0 for uploads and once the server no longer holds the run's stream.
 
 ## 5. Acceptance and deployment
 

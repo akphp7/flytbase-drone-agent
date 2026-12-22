@@ -93,6 +93,26 @@ def healthz():
     return {"status": "ok", "live_available": agent.live_available(), "live_calls_left": agent.quota_left()}
 
 
+def _policy_json(policy):
+    return {"policy": policy, "defaults": agent.POLICY_DEFAULTS, "bounds": agent.POLICY_BOUNDS,
+            "custom": policy != agent.POLICY_DEFAULTS}
+
+
+@app.get("/api/policies")
+def get_policies():
+    return _policy_json(agent.get_policy())
+
+
+@app.post("/api/policies")
+def set_policies(update: agent.PolicyUpdate):
+    try:
+        policy = agent.update_policy(update)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from None
+    log.info("alert policy is now %s", policy)
+    return _policy_json(policy)
+
+
 @app.get("/api/scenarios")
 def scenarios():
     data = agent.load_scenarios()
