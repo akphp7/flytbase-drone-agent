@@ -23,7 +23,7 @@ import db
 
 log = logging.getLogger("agent")
 
-VISION_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+VISION_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 EMBED_MODEL = os.getenv("GEMINI_EMBED_MODEL", "gemini-embedding-001")
 
 SCENARIOS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "scenarios.json")

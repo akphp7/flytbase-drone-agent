@@ -326,7 +326,7 @@ class FakeGemini:
         self.models = self
 
     def generate_content(self, model, contents, config):
-        assert model == "gemini-2.5-flash"
+        assert model == "gemini-3.5-flash-lite"
         if config.response_schema is agent.QAAnswer:
             return SimpleNamespace(text=json.dumps({"answer": "model answer", "citations": self.citations}))
         self.vision_calls += 1

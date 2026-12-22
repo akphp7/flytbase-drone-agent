@@ -12,7 +12,7 @@ flowchart LR
   API --> SRC{Source}
   SRC -->|mp4, jpg, png| CV["OpenCV keyframes, max 24"]
   SRC -->|scenario| RP["Replay VLM: recorded outputs"]
-  CV --> VLM["gemini-2.5-flash, JSON output"]
+  CV --> VLM["gemini-3.5-flash-lite, JSON output"]
   TEL["Simulated telemetry"] --> FUSE["Fuse by timestamp"]
   VLM --> FUSE
   RP --> FUSE

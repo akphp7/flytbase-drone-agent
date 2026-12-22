@@ -1077,7 +1077,7 @@ function commandCenter() {
         <template x-for="(step, i) in [
           ['src', 'Source', 'Scenario, or mp4 / jpg / png upload'],
           ['code', 'Keyframes + telemetry', 'OpenCV, max 24 frames, fused by timestamp'],
-          ['neural', 'Perception (VLM)', 'gemini-2.5-flash, JSON output, 4 frames per call. Scenarios replay recorded outputs'],
+          ['neural', 'Perception (VLM)', 'gemini-3.5-flash-lite, JSON output, 4 frames per call. Scenarios replay recorded outputs'],
           ['code', 'Temporal memory', 'Match by plate, else type + colour + make/model'],
           ['code', 'Alert + action engine', 'Rules below; recommendations only'],
           ['code', 'SQLite index', 'FTS5 + 768-d vectors (gemini-embedding-001), rank fusion'],
