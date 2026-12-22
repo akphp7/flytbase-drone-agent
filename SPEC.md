@@ -32,13 +32,26 @@ flowchart LR
 
 **Memory.** Match on plate, else type + color + make/model. Lookalikes can merge, so show match confidence. A gap over 10 min starts a new visit. Dwell adds only gaps up to 90 s, since absence of footage proves nothing. Scope is one replay run, or one browser session per day for uploads.
 
-| Rule                 | Trigger                             | Severity | Drone action          |
-| -------------------- | ----------------------------------- | -------- | --------------------- |
-| After-hours presence | Person or vehicle, 22:00–05:00      | medium   | Hover 25 m, track     |
-| Loitering            | Dwell ≥ 60 s at night, 300 s by day | high     | Hover 15 m, spotlight |
-| Repeat vehicle       | Second visit that day               | low      | Capture plate         |
+| Rule                 | Trigger (default policy)                        | Severity | Drone action          |
+| -------------------- | ----------------------------------------------- | -------- | --------------------- |
+| After-hours presence | Person or vehicle in the curfew, 22:00–05:00    | medium   | Hover 25 m, track     |
+| Loitering            | Dwell ≥ 60 s in the curfew, 300 s outside it    | high     | Hover 15 m, spotlight |
+| Repeat vehicle       | Second visit that day, or later                 | low      | Capture plate         |
 
-Deduplicate on entity + zone for 10 min. Repeats increment `occurrences`; higher severity escalates the same alert. Actions are recommendations, never flight commands.
+Deduplicate on entity + zone for the cooldown (default 10 min). Repeats increment `occurrences`; higher severity escalates the same alert. Actions are recommendations, never flight commands.
+
+**Policy tuner.** Operators change these thresholds live; the rule engine reads the active policy once per frame. One policy serves the whole server. It is held in memory, so a restart restores the defaults, and the endpoint has no authentication. Raised alerts are not recomputed: re-run a scenario to see a change. Search phrases such as "after hours" keep their fixed times.
+
+| Key                      | Default   | Accepted             |
+| ------------------------ | --------- | -------------------- |
+| `after_hours_start`      | `"22:00"` | 24-hour `HH:MM`      |
+| `after_hours_end`        | `"05:00"` | 24-hour `HH:MM`      |
+| `night_loiter_s`         | 60        | integer, 10–600      |
+| `day_loiter_s`           | 300       | integer, 30–1800     |
+| `repeat_visit_threshold` | 2         | integer, 2–10 visits |
+| `cooldown_min`           | 10        | integer, 1–60        |
+
+The curfew includes its start and excludes its end, wraps midnight when the start is later than the end, and the two must differ.
 
 **Search.** Parse object, zone and time into SQL filters, returning every match. Rank remaining text by FTS5 and cosine (NumPy), merged with reciprocal rank fusion. Q&A receives retrieved rows only; the server rejects citations outside them. Without an API key, search uses FTS5 plus precomputed vectors for suggested queries, and answers use SQL templates.
 
@@ -207,14 +220,24 @@ requirements.txt
 | GET    | `/api/alerts`            | `run_id`, `severity`                                                                           |
 | POST   | `/api/alerts/{id}/ack`   | Acknowledge                                                                                    |
 | POST   | `/api/ask`               | `{run_id, question}` → `{answer, citations[]}`                                                 |
+| GET    | `/api/policies`          | `{policy, defaults, bounds, custom}`                                                           |
+| POST   | `/api/policies`          | Partial policy update, or `{"reset": true}`; same response as GET                              |
 
 **Paced playback.** `pace_ms` (default 0, clamped to 0–3000) applies to replay runs only: that many milliseconds pass between one frame's events and the next, replacing the default replay delay (`REPLAY_DELAY_S`, 0.3 s), which still applies at 0. It is held in memory, not in the schema, so it reads 0 for uploads and once the server no longer holds the run's stream.
 
+`POST /api/policies` applies a valid body as a whole. An unknown key, a wrong type, an out-of-range value or equal curfew times returns 422 and changes nothing. With `reset`, the defaults are restored first and any other keys are then applied.
+
+**Policy drawer.** A Policies button in the top bar, with an amber dot while the policy differs from the defaults, opens a slide-over with a control per key, "Reset Defaults" and "Save & Re-Run Current Scenario" ("Save Policy" when no scenario is loaded). The architecture drawer shows the active thresholds.
+
 ## 5. Acceptance and deployment
+
+The first three cases assume the default policy.
 
 - F150 at 08:12 and 17:40: two visits, one low alert.
 - Person at main gate from 00:00: medium alert, escalating to high at 00:01.
 - Normal patrol: zero alerts.
 - "Show all truck events": every truck frame, nothing else.
+- `repeat_visit_threshold` 3: the F150 scenario raises no alert.
+- `night_loiter_s` 20: the main gate alert turns high at 00:00:20.
 
 Render: `uvicorn main:app --host 0.0.0.0 --port $PORT`; set `GEMINI_API_KEY`. Free instances sleep after 15 min and lose SQLite; use an always-on instance during review. Cap daily live calls. To scale past one site, move to Postgres with a vector index.
