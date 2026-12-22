@@ -202,7 +202,10 @@ def parse_query(query, known_zones=()):
                 break
 
     aliases = dict(ZONE_ALIASES)
-    aliases.update({normalize_zone(z): normalize_zone(z) for z in known_zones})
+    known = {normalize_zone(z) for z in known_zones}
+    aliases.update({z: z for z in known})
+    if "north perimeter" in known and "perimeter" not in known:  # the short name means the same fence
+        aliases["perimeter"] = "north perimeter"
     for phrase in sorted(aliases, key=len, reverse=True):
         if consume(rf"\b{re.escape(phrase)}\b"):
             filters.zone = aliases[phrase]

@@ -118,7 +118,8 @@ def test_health_dashboard_and_scenarios(server):
     assert health["status"] == "ok" and health["live_available"] is False
     assert "Drone Security Analyst" in server.get("/").text
     listed = server.get("/api/scenarios").json()
-    assert [s["id"] for s in listed["scenarios"]] == ["f150_repeat", "night_loiter", "normal_patrol"]
+    assert [s["id"] for s in listed["scenarios"]] == [
+        "f150_repeat", "night_loiter", "normal_patrol", "shift_24h", "perimeter_breach"]
 
 
 def test_dashboard_is_served_and_matches_the_api(server):
@@ -293,6 +294,149 @@ def test_pace_is_clamped_and_can_be_skipped(server):
     assert wait_done(server, slow)["status"] == "done"  # within 10 s; five 3 s gaps would take 15 s
     assert len([e for e in read_events(server, slow) if e["event"] == "frame"]) == 6
     assert server.post("/api/runs/nope/finish").status_code == 404
+
+
+# ---------------------------------------------------------- multi-incident scenarios
+
+SUGGESTIONS = json.loads(re.search(
+    r'<script type="application/json" id="suggestions">(.*?)</script>',
+    (ROOT / "static" / "index.html").read_text(encoding="utf-8"), re.S).group(1))
+
+
+def play(server, scenario):
+    response = server.post("/api/runs", data={"scenario_id": scenario})
+    assert response.status_code == 202, response.text
+    run_id = response.json()["run_id"]
+    events = read_events(server, run_id)
+    return SimpleNamespace(id=run_id, events=events, run=wait_done(server, run_id))
+
+
+@pytest.fixture(scope="module")
+def shift(server):
+    return play(server, "shift_24h")
+
+
+@pytest.fixture(scope="module")
+def breach(server):
+    return play(server, "perimeter_breach")
+
+
+def alert_rows(server, run):
+    """(entity label, zone, rule, severity, occurrences), oldest alert first."""
+    labels = {e["id"]: e["label"] for e in run.run["entities"]}
+    return [(labels[a["entity_id"]], a["zone"], a["rule"], a["severity"], a["occurrences"])
+            for a in sorted(alerts_of(server, run.id), key=lambda a: a["id"])]
+
+
+def numbers(server, run, found):
+    """1-based frame numbers, as the scenario lists them."""
+    order = [f["id"] for f in sorted(frames_of(server, run_id=run.id), key=lambda f: f["ts"])]
+    return [order.index(i) + 1 for i in found]
+
+
+def test_shift_raises_only_the_repeat_vehicle_and_trespasser_alerts(server, shift):
+    assert shift.run["status"] == "done" and shift.run["mode"] == "replay"
+    frames = frames_of(server, run_id=shift.id)
+    assert len(frames) == 16 and (frames[0]["ts"][11:16], frames[-1]["ts"][11:16]) == ("08:10", "00:05")
+    assert {f["zone"] for f in frames} == {
+        "Main Gate", "Driveway", "Front Porch", "Loading Bay", "Garden", "North Perimeter"}
+
+    assert alert_rows(server, shift) == [
+        ("Blue Ford F150", "Main Gate", "repeat_vehicle", "low", 2),
+        ("Person in black", "North Perimeter", "after_hours", "medium", 1),
+        ("Person in black", "Main Gate", "loitering", "high", 4),  # four frames, one alert
+    ]
+    raised = [e for e in shift.events if e["event"] == "alert"]
+    assert [(e["ts"][11:19], e["zone"], e["data"]["severity"]) for e in raised] == [
+        ("17:40:00", "Main Gate", "low"), ("00:02:00", "North Perimeter", "medium"),
+        ("00:02:30", "Main Gate", "medium"), ("00:03:10", "Main Gate", "high")]
+    assert raised[2]["data"]["alert_id"] == raised[3]["data"]["alert_id"]  # escalated, not duplicated
+
+    entities = {e["label"]: e for e in shift.run["entities"]}
+    assert [v["first_seen"][11:16] for v in entities["Blue Ford F150"]["visits"]] == ["08:32", "17:40"]
+    assert entities["White Ford Transit"]["visit_count"] == 1  # the delivery is logged, without an alert
+    assert entities["Brown dog"]["type"] == "animal"  # at 22:35, and no after-hours alert
+    assert entities["Person in black"]["dwell_s"] == 180
+
+
+def test_breach_tracks_each_entity_across_zones(server, breach):
+    assert breach.run["status"] == "done"
+    frames = frames_of(server, run_id=breach.id)
+    assert len(frames) == 14
+    assert all("23:15" <= f["ts"][11:16] <= "23:25" for f in frames)
+    assert max(sum(o["type"] in ("person", "car") for o in f["objects"]) for f in frames) == 3
+    assert sorted((e["type"], e["label"]) for e in breach.run["entities"]) == [
+        ("car", "Black sedan"), ("package", "Brown package"),
+        ("person", "Person in grey"), ("person", "Person in red")]
+
+    assert alert_rows(server, breach) == [
+        ("Black sedan", "North Perimeter", "loitering", "high", 4),
+        ("Person in grey", "North Perimeter", "loitering", "high", 3),
+        ("Person in red", "North Perimeter", "after_hours", "medium", 2),
+        ("Person in grey", "Loading Bay", "loitering", "high", 4),
+        ("Person in red", "Loading Bay", "loitering", "high", 4),
+        ("Black sedan", "Loading Bay", "loitering", "high", 3),
+        ("Person in grey", "Garage", "loitering", "high", 3),
+        ("Person in red", "Garage", "loitering", "high", 3),
+    ]
+    near = frames_of(server, run_id=breach.id, q="activity at the perimeter")  # short for North Perimeter
+    assert near and {f["zone"] for f in near} == {"North Perimeter"}
+
+
+def test_shift_questions(server, shift):
+    def answer(question):
+        body = ask(server, shift.id, question)
+        return body["answer"], numbers(server, shift, body["citations"])
+
+    text, cited = answer("How many times did the F150 visit?")
+    assert "2 visits (08:32 at Main Gate, 17:40 at Main Gate)" in text and cited == [2, 9]
+    assert answer("Was a package delivered?")[1] == [5, 6]
+    text, cited = answer("Any alerts after midnight?")
+    assert text.startswith("2 alerts.") and "F150" not in text and cited == [12, 14]
+    assert answer("Where did the person in black go?") == (
+        "Person in black: North Perimeter (00:02) -> Main Gate (00:02-00:05).", [12, 13])
+    text, cited = answer("Any animals in the garden?")
+    assert "Brown dog" in text and cited == [11]
+
+
+def test_breach_multi_hop_questions(server, breach):
+    def answer(question):
+        body = ask(server, breach.id, question)
+        return body["answer"], numbers(server, breach, body["citations"])
+
+    path = "North Perimeter ({}) -> Loading Bay (23:18-23:20) -> Garage (23:21-23:22) -> Loading Bay (23:23)."
+    text, _ = answer("Which zones did the two people move through?")
+    assert text == f"Person in grey: {path.format('23:16-23:17')} Person in red: {path.format('23:17')}"
+    assert answer("Where did the black sedan go?") == (
+        "Black sedan: North Perimeter (23:15-23:17) -> Loading Bay (23:19-23:23) -> North Perimeter (23:24).",
+        [2, 7, 13])
+    # a zone named in a path question does not cut the path short
+    assert "Garage" in answer("Where did the person in red go after the loading bay?")[0]
+    assert "Sedan" not in answer("Trace the person in grey")[0].title()
+    text, _ = answer("Any alerts at the loading bay?")
+    assert text.startswith("3 alerts.") and "Garage" not in text
+    assert answer("Who was at the garage after 23:22?")[1] == [10, 11]
+    assert ask(server, breach.id, "Where did the white truck go?")["citations"] == []
+
+
+@pytest.mark.parametrize("scenario", [s["id"] for s in agent.load_scenarios()["scenarios"]])
+def test_every_suggestion_finds_something(server, scenario):
+    run = play(server, scenario)
+    for query in SUGGESTIONS[scenario]["searches"]:
+        assert frames_of(server, run_id=run.id, q=query), query
+    for question in SUGGESTIONS[scenario]["questions"]:
+        cited = ask(server, run.id, question)["citations"]
+        quiet = (scenario, question) == ("normal_patrol", "Any suspicious activity?")
+        assert bool(cited) != quiet, question
+
+
+def test_new_keyframes_are_png_and_match_their_telemetry(server, shift, breach):
+    for run in (shift, breach):
+        for frame in frames_of(server, run_id=run.id):
+            response = server.get(frame["image_url"])
+            assert response.headers["content-type"] == "image/png"
+            image = cv2.imdecode(np.frombuffer(response.content, np.uint8), cv2.IMREAD_COLOR)
+            assert image.shape == (360, 640, 3)
 
 
 # ------------------------------------------------------- rules and ingestion

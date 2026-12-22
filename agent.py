@@ -677,16 +677,22 @@ Rows (JSON): {rows}"""
 
 ALERT_INTENT = re.compile(r"\b(alerts?|suspicious|intruders?|intrusion|loiter\w*|threats?|warnings?|incidents?)\b")
 VISIT_INTENT = re.compile(r"\b(how many|how often|when did|visit\w*|came|come back|return\w*)\b")
+MOVE_INTENT = re.compile(r"\b(where did|which zones|what zones|path|route|trace)\b")
 COLORS = ("black", "white", "grey", "gray", "silver", "red", "blue", "green", "yellow", "orange", "brown")
 NO_MATCH = {"answer": "No recorded frames match that question.", "citations": []}
 
 
 def _retrieve(conn, run_id, question):
     """The only rows that Q&A may see."""
-    alert_intent = bool(ALERT_INTENT.search(question.lower()))
-    if alert_intent:  # alert frames, narrowed by whatever object, zone or time was asked
-        filters = db.parse_query(question, [r[0] for r in conn.execute(
-            "SELECT DISTINCT zone FROM frames WHERE run_id=?", (run_id,))])
+    moving = bool(MOVE_INTENT.search(question.lower()))
+    alert_intent = not moving and bool(ALERT_INTENT.search(question.lower()))
+    known_zones = [r[0] for r in conn.execute("SELECT DISTINCT zone FROM frames WHERE run_id=?", (run_id,))]
+    if moving:  # a path spans zones, so a zone named in the question must not cut it short
+        filters = db.parse_query(question, known_zones)
+        filters.zone = None
+        found = db.filter_frames(conn, run_id, filters)
+    elif alert_intent:  # alert frames, narrowed by whatever object, zone or time was asked
+        filters = db.parse_query(question, known_zones)
         alert_frames = {r[0] for r in conn.execute("SELECT frame_id FROM alerts WHERE run_id=?", (run_id,))}
         found = [r for r in db.filter_frames(conn, run_id, filters) if r["id"] in alert_frames]
     else:
@@ -705,6 +711,29 @@ def _retrieve(conn, run_id, question):
         rows.append({"frame_id": frame["id"], "ts": frame["ts"], "zone": frame["zone"],
                      "caption": frame["caption"], "objects": objects, "alerts": alerts})
     return rows, types, alert_intent
+
+
+def path_answer(matches):
+    """Zone by zone, per entity. `matches` are (row, object) pairs, oldest first."""
+    paths = {}  # entity -> legs; a new zone or a new visit starts a new leg
+    for row, obj in matches:
+        if obj["type"] not in ("person", "animal", *db.VEHICLES):
+            continue
+        legs = paths.setdefault((obj["entity_id"], obj["label"]), [])
+        if legs and (legs[-1]["zone"], legs[-1]["visit_id"]) == (row["zone"], obj["visit_id"]):
+            legs[-1]["last"] = row["ts"][11:16]
+        else:
+            legs.append({"zone": row["zone"], "visit_id": obj["visit_id"], "frame_id": row["frame_id"],
+                         "first": row["ts"][11:16], "last": row["ts"][11:16]})
+    if not paths:
+        return dict(NO_MATCH)
+    parts, citations = [], []
+    for (_, label), legs in paths.items():
+        steps = " -> ".join(
+            f"{leg['zone']} ({leg['first']}{'' if leg['first'] == leg['last'] else '-' + leg['last']})" for leg in legs)
+        parts.append(f"{label}: {steps}.")
+        citations += [leg["frame_id"] for leg in legs]
+    return {"answer": " ".join(parts), "citations": list(dict.fromkeys(citations))}
 
 
 def template_answer(question, rows, types, alert_intent):
@@ -727,6 +756,9 @@ def template_answer(question, rows, types, alert_intent):
     ]
     if not rows or ((types or colors) and not matches):
         return dict(NO_MATCH)
+
+    if MOVE_INTENT.search(lowered):
+        return path_answer(matches)
 
     if VISIT_INTENT.search(lowered) and matches:
         visits = {}  # entity -> visit_id -> first retrieved row

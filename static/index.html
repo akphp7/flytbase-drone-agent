@@ -69,11 +69,40 @@
   }
 </style>
 <script defer src="https://cdn.jsdelivr.net/npm/lucide@0.469.0/dist/umd/lucide.min.js"></script>
+<!-- Search chips and questions per scenario. The tests run every one of these against its scenario. -->
+<script type="application/json" id="suggestions">
+{
+  "default": {
+    "searches": ["Show all truck events", "Who loitered at the gate?", "After-hours activity"],
+    "questions": ["What happened today?", "Any alerts?", "Which vehicles were seen?"]
+  },
+  "f150_repeat": {
+    "searches": ["Show all truck events", "Truck events after 17:00", "pickup arriving", "parcel delivery at the doorstep"],
+    "questions": ["How many times did the F150 visit?", "When did the blue truck come?", "What happened today?"]
+  },
+  "night_loiter": {
+    "searches": ["Who loitered at the gate?", "After-hours activity", "intruder lurking near the entrance"],
+    "questions": ["Any alerts at the main gate?", "Who was at the gate after midnight?", "What happened today?"]
+  },
+  "normal_patrol": {
+    "searches": ["Package at the front porch", "quiet patrol with nothing unusual", "pet on the lawn", "parcel delivery at the doorstep"],
+    "questions": ["Any suspicious activity?", "Was a package delivered?", "What happened today?"]
+  },
+  "shift_24h": {
+    "searches": ["Show all truck events", "white delivery van", "stray dog in the garden", "Person after midnight", "intruder lurking near the entrance"],
+    "questions": ["How many times did the F150 visit?", "Was a package delivered?", "Any alerts after midnight?", "Where did the person in black go?", "Any animals in the garden?"]
+  },
+  "perimeter_breach": {
+    "searches": ["dark sedan stopped outside the fence", "two people at the garage door", "People at the loading bay", "Activity at the north perimeter"],
+    "questions": ["Which zones did the two people move through?", "Where did the black sedan go?", "Any alerts at the loading bay?", "Who was at the garage after 23:22?", "What happened today?"]
+  }
+}
+</script>
 <script>
 'use strict';
 
-// Plot positions for the radar, from the GPS points in scenarios.json. `dormant` zones have no patrol
-// data: they can only be selected for an upload.
+// Plot positions for the radar, from the GPS points in scenarios.json. `sameAs` marks a second name
+// for a zone that is already drawn.
 const ZONES = [
   { name: 'Main Gate',   lat: 18.52040, lon: 73.85670 },
   { name: 'Driveway',    lat: 18.52052, lon: 73.85684 },
@@ -81,13 +110,16 @@ const ZONES = [
   { name: 'Front Porch', lat: 18.52066, lon: 73.85702 },
   { name: 'Back Yard',   lat: 18.52083, lon: 73.85710 },
   { name: 'Perimeter',   lat: 18.52095, lon: 73.85660, sub: 'NORTH' },
-  { name: 'Loading Bay', lat: 18.52045, lon: 73.85708, dormant: true },
-  { name: 'Garden',      lat: 18.52088, lon: 73.85686, dormant: true },
+  { name: 'Loading Bay', lat: 18.52045, lon: 73.85708 },
+  { name: 'Garden',      lat: 18.52088, lon: 73.85686 },
+  { name: 'North Perimeter', lat: 18.52095, lon: 73.85660, sameAs: 'Perimeter' },
 ];
 const SCENARIO_UI = {
   f150_repeat:   { label: 'Repeat Ford F150',        short: 'F150',      icon: 'truck' },
   night_loiter:  { label: 'Midnight Gate Loitering', short: 'Loitering', icon: 'moon-star' },
   normal_patrol: { label: 'Normal Daytime Patrol',   short: 'Patrol',    icon: 'sun' },
+  shift_24h:        { label: 'Full 24h Property Shift', short: '24h Shift', icon: 'clock' },
+  perimeter_breach: { label: 'Perimeter Breach & Multi-Entity', short: 'Breach', icon: 'siren' },
 };
 const PACE_MS = 1500;  // "Live Patrol": server-side delay between frames
 const SEVERITY = {
@@ -102,6 +134,11 @@ const MAX_UPLOAD = 50 * 1024 * 1024;
 
 const escapeHtml = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const zoneKey = z => String(z || '').toLowerCase().replace(/_/g, ' ').trim();
+const radarKey = z => {  // the key of the radar circle that stands for zone `z`
+  const zone = ZONES.find(c => zoneKey(c.name) === zoneKey(z));
+  return zoneKey(zone?.sameAs || z);
+};
+const SUGGESTIONS = JSON.parse(document.getElementById('suggestions').textContent);
 const project = (lat, lon) => ({
   x: Math.min(372, Math.max(28, (lon - 73.85650) / 0.0007 * 400)),
   y: Math.min(272, Math.max(28, 300 - (lat - 18.52030) / 0.00075 * 300)),
@@ -431,14 +468,7 @@ function commandCenter() {
 
     // ---------------------------------------------------------------- Q&A
 
-    get quickQuestions() {
-      const byScenario = {
-        f150_repeat: ['How many times did the F150 visit?', 'When did the blue truck come?', 'What happened today?'],
-        night_loiter: ['Any alerts at the main gate?', 'Who was at the gate after midnight?', 'What happened today?'],
-        normal_patrol: ['Any suspicious activity?', 'Was a package delivered?', 'What happened today?'],
-      };
-      return byScenario[this.run?.source] || ['What happened today?', 'Any alerts?', 'Which vehicles were seen?'];
-    },
+    get suggestions() { return SUGGESTIONS[this.run?.source] || SUGGESTIONS.default; },
 
     async ask(text) {
       const question = (text ?? this.question).trim();
@@ -547,22 +577,21 @@ function commandCenter() {
       const worst = {};
       const rank = { low: 1, medium: 2, high: 3 };
       for (const a of this.alerts) {
-        const key = zoneKey(a.zone);
+        const key = radarKey(a.zone);
         if (!a.acknowledged && rank[a.severity] > (rank[worst[key]] || 0)) worst[key] = a.severity;
       }
-      const active = zoneKey(this.latest?.zone);
-      return ZONES.map(z => {
+      const active = radarKey(this.latest?.zone);
+      return ZONES.filter(z => !z.sameAs).map(z => {
         const { x, y } = project(z.lat, z.lon);
         const key = zoneKey(z.name);
         const alert = worst[key];
         const on = key === active;
         const color = alert ? SEVERITY[alert].hex : on ? '#38bdf8' : '#64748b';
         const fill = alert ? .2 : on ? .16 : .05;
-        const dash = z.dormant && !on && !alert ? 'stroke-dasharray="3 4"' : '';
         const label = escapeHtml(z.name.toUpperCase()) + (z.sub ? ` · ${z.sub}` : '');
-        return `<g opacity="${z.dormant && !on && !alert ? .5 : 1}">
+        return `<g>
           <circle cx="${x}" cy="${y}" r="24" fill="${color}" fill-opacity="${fill}" stroke="${color}"
-                  stroke-opacity="${on || alert ? .95 : .4}" ${dash} class="${alert ? 'zone-alert' : ''}"/>
+                  stroke-opacity="${on || alert ? .95 : .4}" class="${alert ? 'zone-alert' : ''}"/>
           <circle cx="${x}" cy="${y}" r="2" fill="${color}"/>
           <text x="${x}" y="${y + 36}" text-anchor="middle" fill="${on || alert ? '#e2e8f0' : '#64748b'}"
                 font-size="8.5" letter-spacing=".8" font-family="JetBrains Mono, monospace">${label}</text></g>`;
@@ -700,16 +729,32 @@ function commandCenter() {
   </div>
 
   <!-- mission launcher -->
-  <nav class="ml-auto flex items-center gap-1.5 min-w-0 overflow-x-auto scroll py-1" aria-label="Mission launcher">
-    <template x-for="s in scenarios" :key="s.id">
-      <button type="button" @click="launch(s.id)" :disabled="launching !== null" :title="scenarioUi(s).label + ' — ' + s.description"
-              class="shrink-0 h-8 flex items-center gap-1.5 px-2.5 rounded-lg border text-[12px] font-medium transition-all duration-200"
-              :class="run?.source === s.id ? 'border-sky-400/60 bg-sky-400/10 text-sky-200' : 'hair bg-panel text-slate-300 hover:border-sky-400/40 hover:text-white'">
-        <span class="w-3.5 h-3.5" :class="launching === s.id && 'animate-spin'" x-icon="launching === s.id ? 'loader-circle' : scenarioUi(s).icon"></span>
-        <span class="hidden min-[1560px]:inline" x-text="scenarioUi(s).label"></span>
-        <span class="min-[1560px]:hidden" x-text="scenarioUi(s).short"></span>
-      </button>
-    </template>
+  <nav class="ml-auto min-w-0 sm:relative" aria-label="Mission launcher" x-data="{ open: false }"
+       @click.outside="open = false" @keydown.escape.window="open = false">
+    <button type="button" @click="open = !open" :aria-expanded="open" aria-controls="mission-menu" data-testid="mission-toggle"
+            class="max-w-full h-8 flex items-center gap-1.5 px-2.5 rounded-lg border text-[12px] font-medium transition-all duration-200"
+            :class="scenario ? 'border-sky-400/60 bg-sky-400/10 text-sky-200' : 'hair bg-panel text-slate-300 hover:border-sky-400/40 hover:text-white'">
+      <span class="w-3.5 h-3.5 shrink-0" :class="launching && 'animate-spin'"
+            x-icon="launching ? 'loader-circle' : scenario ? scenarioUi(scenario).icon : 'radar'"></span>
+      <span class="truncate hidden min-[480px]:inline" x-text="scenario ? scenarioUi(scenario).label : 'Choose mission'"></span>
+      <span class="truncate min-[480px]:hidden" x-text="scenario ? scenarioUi(scenario).short : 'Mission'"></span>
+      <span class="w-3.5 h-3.5 shrink-0 text-slate-500" x-icon="'chevron-down'"></span>
+    </button>
+    <div id="mission-menu" x-show="open" x-transition.opacity
+         class="absolute left-3 right-3 top-full z-40 sm:left-auto sm:right-0 sm:mt-2 sm:w-[24rem] panel !bg-obsidian p-1.5 shadow-2xl max-h-[70vh] overflow-y-auto scroll">
+      <template x-for="s in scenarios" :key="s.id">
+        <button type="button" @click="open = false; launch(s.id)" :disabled="launching !== null" :data-scenario="s.id"
+                class="w-full flex items-start gap-2.5 p-2 rounded-lg text-left transition-all duration-200"
+                :class="run?.source === s.id ? 'bg-sky-400/10 text-sky-200' : 'text-slate-300 hover:bg-sky-400/5 hover:text-white'">
+          <span class="w-4 h-4 mt-0.5 shrink-0 text-sky-400" x-icon="scenarioUi(s).icon"></span>
+          <span class="flex-1 min-w-0">
+            <span class="block text-[12px] font-medium" x-text="scenarioUi(s).label"></span>
+            <span class="block text-[11px] text-slate-500" x-text="s.description"></span>
+          </span>
+          <span class="font-mono text-[11px] text-slate-500 shrink-0" x-text="s.frame_count + ' fr'"></span>
+        </button>
+      </template>
+    </div>
   </nav>
   <div class="order-last lg:order-none ml-auto lg:ml-0 shrink-0 h-8 flex items-center p-0.5 rounded-full border hair bg-panel text-[11px] font-medium" role="group" aria-label="Playback speed">
     <button type="button" @click="paced = false" :aria-pressed="!paced" title="Play scenarios as fast as they process"
@@ -783,7 +828,7 @@ function commandCenter() {
         <text x="392" y="293" text-anchor="end" fill="#475569" font-size="8" font-family="JetBrains Mono, monospace"
               x-text="telemetry ? `ALT RING ${telemetry.alt_m.toFixed(0)} m` : 'AWAITING TELEMETRY'"></text>
       </svg>
-      <p class="text-[10px] text-slate-500 mt-1.5">Telemetry is simulated. Dashed zones have no patrol data and are upload-only.</p>
+      <p class="text-[10px] text-slate-500 mt-1.5">Telemetry is simulated.</p>
     </div>
 
     <div class="grid grid-cols-2 gap-2 shrink-0">
@@ -875,12 +920,10 @@ function commandCenter() {
       </div>
       <div class="flex flex-wrap items-center gap-1.5">
         <span class="label !text-[9px]">Try</span>
-        <template x-for="q in ['Show all truck events', 'Who loitered at the gate?', 'After-hours activity']" :key="q">
-          <button type="button" class="chip" :class="filters.q === q && 'chip-on'" :disabled="!run" @click="useQuery(q)" x-text="q"></button>
-        </template>
-        <template x-for="q in suggested.filter(s => s !== 'Show all truck events').slice(0, 3)" :key="q">
-          <button type="button" class="chip !border-indigo-400/25" :class="filters.q === q && 'chip-on'" :disabled="!run"
-                  @click="useQuery(q)" title="Semantic query (vector search)" x-text="q"></button>
+        <template x-for="q in suggestions.searches" :key="q">
+          <button type="button" class="chip" :class="[filters.q === q && 'chip-on', suggested.includes(q) && '!border-indigo-400/25']"
+                  :disabled="!run" :title="suggested.includes(q) ? 'Semantic query (vector search)' : ''"
+                  @click="useQuery(q)" x-text="q"></button>
         </template>
       </div>
     </div>
@@ -1047,7 +1090,7 @@ function commandCenter() {
         <div x-show="!messages.length" class="text-[12px] text-slate-500">
           <p x-text="run ? 'Ask about this patrol. Every citation links to the frame it came from.' : 'Launch a mission, then ask the analyst about it.'"></p>
           <div class="mt-2 flex flex-col items-start gap-1.5" x-show="run">
-            <template x-for="q in quickQuestions" :key="q">
+            <template x-for="q in suggestions.questions" :key="q">
               <button type="button" class="chip !whitespace-normal text-left" @click="ask(q)" x-text="q"></button>
             </template>
           </div>
@@ -1071,8 +1114,8 @@ function commandCenter() {
       </div>
       <div class="p-2.5 border-t hair shrink-0 space-y-2">
         <div class="flex gap-1.5 overflow-x-auto scroll pb-0.5" x-show="run && messages.length">
-          <template x-for="q in quickQuestions" :key="q">
-            <button type="button" class="chip" :disabled="asking" @click="ask(q)" x-text="q"></button>
+          <template x-for="q in suggestions.questions" :key="q">
+            <button type="button" class="chip shrink-0" :disabled="asking" @click="ask(q)" x-text="q"></button>
           </template>
         </div>
         <form class="flex gap-2" @submit.prevent="ask()">
@@ -1098,7 +1141,7 @@ function commandCenter() {
   </div>
   <form class="flex-1 overflow-y-auto scroll p-4 space-y-4" @submit.prevent="submitUpload()">
     <div x-show="health && !health.live_available" class="rounded-lg border border-amber-400/30 bg-amber-400/10 p-3 text-[12px] text-amber-200">
-      Live analysis needs <span class="font-mono">GEMINI_API_KEY</span> on the server. Replay never stands in for an upload, so uploads are disabled. The three scenario missions still work.
+      Live analysis needs <span class="font-mono">GEMINI_API_KEY</span> on the server. Replay never stands in for an upload, so uploads are disabled. The built-in scenario missions still work.
     </div>
     <div x-show="health?.live_available && health.live_calls_left === 0" class="rounded-lg border border-amber-400/30 bg-amber-400/10 p-3 text-[12px] text-amber-200">
       The daily live call limit is used up.
