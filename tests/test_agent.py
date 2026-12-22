@@ -27,6 +27,7 @@ from fastapi.testclient import TestClient
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+os.environ["DRONE_ENV_FILE"] = os.devnull  # tests never read a developer's .env, nor do their subprocesses
 
 import agent  # noqa: E402
 import db  # noqa: E402
@@ -135,6 +136,21 @@ def test_dashboard_is_served_and_matches_the_api(server):
         assert scenario["id"] in page
         for frame in scenario["frames"]:
             assert f"name: '{frame['zone']}'" in page  # every patrol zone is on the radar
+
+
+def test_env_file_is_loaded_without_overriding(tmp_path):
+    env_file = tmp_path / ".env"
+    env_file.write_text("GEMINI_API_KEY=from-file\nGEMINI_MODEL=model-from-file\n")
+    env = {k: v for k, v in os.environ.items() if k not in ("GEMINI_API_KEY", "GEMINI_MODEL")}
+    env["DRONE_ENV_FILE"] = str(env_file)
+
+    def loaded(**shell):
+        code = "import os, main, agent; print(os.environ['GEMINI_API_KEY'], agent.VISION_MODEL)"
+        return subprocess.run([sys.executable, "-c", code], cwd=ROOT, env={**env, **shell},
+                              capture_output=True, text=True, check=True).stdout.split()
+
+    assert loaded() == ["from-file", "model-from-file"]
+    assert loaded(GEMINI_API_KEY="from-shell") == ["from-shell", "model-from-file"]
 
 
 def test_precomputed_vectors_are_768d_and_normalized():

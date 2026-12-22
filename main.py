@@ -11,12 +11,16 @@ from collections import OrderedDict
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
+from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-import agent
-import db
+# Before `agent` is imported: it reads the model IDs at import time. Real environment variables win.
+load_dotenv(os.getenv("DRONE_ENV_FILE", os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")))
+
+import agent  # noqa: E402
+import db  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("main")
