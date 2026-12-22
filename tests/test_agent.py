@@ -802,3 +802,113 @@ def test_dispatch_streams_on_the_active_run_and_survives_escalation(server):
     assert (escalated["severity"], escalated["acknowledged"], escalated["dispatched"]) == ("high", False, True)
     assert escalated["action"]["altitude_m"] == 15
     assert escalated["dispatch"] == record and record["action"]["altitude_m"] == 25  # what was actually sent
+
+
+# ------------------------------------------------------------------ frame detail
+
+def detail_of(client, frame_id):
+    response = client.get(f"/api/frames/{frame_id}")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert set(body) == {"frame", "detections", "entity_history"}
+    return body
+
+
+def assert_normalized(box):
+    x, y, w, h = box
+    assert 0 <= x < 1 and 0 <= y < 1 and w > 0 and h > 0
+    assert x + w <= 1.0001 and y + h <= 1.0001
+
+
+def test_frame_detail_boxes_are_normalized_xywh(server, runs):
+    frames = frames_of(server, run_id=runs["f150_repeat"].id)
+    for listed in frames:
+        body = detail_of(server, listed["id"])
+        assert {k: v for k, v in body["frame"].items() if k != "idx"} == listed  # same shape as the list
+        assert len(body["detections"]) == len(listed["objects"])
+        for detection, stored in zip(body["detections"], listed["objects"]):
+            assert set(detection) == {"id", "entity_id", "entity_label", "type", "activity", "confidence",
+                                      "bbox", "bbox_source"}
+            assert_normalized(detection["bbox"])
+            x1, y1, x2, y2 = stored["bbox"]
+            assert detection["bbox"] == pytest.approx([x1, y1, x2 - x1, y2 - y1], abs=1e-4)
+            assert detection["bbox_source"] == "stored"
+
+    [truck] = detail_of(server, frames[1]["id"])["detections"]
+    assert truck["entity_label"] == "Blue Ford F150" and truck["type"] == "truck"
+    assert truck["bbox"] == pytest.approx([0.22, 0.52, 0.34, 0.28])
+
+
+def test_frame_detail_history_has_both_f150_visits(server, runs):
+    run_id = runs["f150_repeat"].id
+    frames = frames_of(server, run_id=run_id)
+    [history] = detail_of(server, frames[8]["id"])["entity_history"]  # asked from the second visit
+    assert history["entity_label"] == "Blue Ford F150"
+    assert (history["visit_count"], history["total_dwell_s"]) == (2, 80)
+    first, second = history["appearances"]
+    for appearance, at, idx in ((first, "08:12:00", 1), (second, "17:40:00", 6)):
+        assert appearance["frame_id"] == frames[idx]["id"] and appearance["idx"] == idx
+        assert appearance["run_id"] == run_id and appearance["zone"] == "Main Gate"
+        assert appearance["ts"][11:19] == at and appearance["activity"]
+        assert appearance["dwell_s"] == 40
+        assert appearance["frame_ids"] == [f["id"] for f in frames[idx:idx + 3]]
+    assert detail_of(server, frames[1]["id"])["entity_history"] == [history]
+
+    empty = detail_of(server, frames[0]["id"])
+    assert empty["detections"] == [] and empty["entity_history"] == []
+
+
+def test_frame_detail_history_follows_zone_changes(server, breach):
+    frames = frames_of(server, run_id=breach.id)
+    history = {h["entity_label"]: h for h in detail_of(server, frames[9]["id"])["entity_history"]}
+    assert len(history) == 2  # the two people at the garage
+    for entity in history.values():
+        zones = [a["zone"] for a in entity["appearances"]]
+        assert zones == ["North Perimeter", "Loading Bay", "Garage", "Loading Bay"]
+        assert entity["visit_count"] == 1
+        assert sum(a["dwell_s"] for a in entity["appearances"]) == entity["total_dwell_s"]
+
+
+def test_frame_detail_unknown_frame(server, runs):
+    for missing in (987654, 0):
+        response = server.get(f"/api/frames/{missing}")
+        assert response.status_code == 404 and response.json()["detail"] == "unknown frame"
+    assert server.get("/api/frames/99999999999999999999").status_code == 422  # not a 500 from SQLite
+    assert server.get("/api/frames/abc").status_code == 422
+
+
+def test_frame_detail_synthesizes_boxes_only_when_needed(tmp_path, monkeypatch):
+    monkeypatch.setenv("DRONE_DB", str(tmp_path / "boxes.db"))
+    boxes = [None, [0.5, 0.5, 0.5, 0.9], [220, 520, 560, 800], [0.1, 0.2, 0.3], [-0.02, 0.2, 1.03, 0.6]]
+    types = ["person", "truck", "package", "person", "car"]
+    with TestClient(main.app) as client:
+        with db.connect() as conn:
+            conn.execute("INSERT INTO runs(id,scope,mode,source,status,started_at) "
+                         "VALUES('r','r','replay','test','done','2026-12-22T00:00:00+00:00')")
+            frame_id = conn.execute(
+                "INSERT INTO frames(run_id,idx,ts,zone,caption,objects_text,status) "
+                "VALUES('r',0,'2026-12-22T10:00:00+00:00','Main Gate','','','ok')").lastrowid
+            for i, (kind, box) in enumerate(zip(types, boxes)):
+                entity = conn.execute("INSERT INTO entities(scope,type,label,signature) VALUES('r',?,?,?)",
+                                      (kind, f"thing {i}", f"sig{i}")).lastrowid
+                conn.execute("INSERT INTO detections(frame_id,entity_id,type,confidence,bbox) VALUES(?,?,?,1,?)",
+                             (frame_id, entity, kind, None if box is None else json.dumps(box)))
+        found = detail_of(client, frame_id)["detections"]
+        assert [d["bbox_source"] for d in found] == ["synthesized"] * 4 + ["stored"]
+        for detection in found:
+            assert_normalized(detection["bbox"])
+        assert len({tuple(d["bbox"]) for d in found}) == 5  # each object gets its own box
+        assert found[-1]["bbox"] == pytest.approx([0.0, 0.2, 1.0, 0.4])  # slight overshoot is clipped
+        assert detail_of(client, frame_id)["detections"] == found  # deterministic
+
+
+def test_frame_detail_history_spans_a_days_uploads(live):
+    client, _ = live
+    first = _upload(client, start="2026-12-22T09:00:00+05:30")
+    wait_done(client, first)
+    second = _upload(client, start="2026-12-22T15:00:00+05:30")
+    wait_done(client, second)
+    frame_id = frames_of(client, run_id=second)[0]["id"]
+    [van] = detail_of(client, frame_id)["entity_history"]
+    assert van["visit_count"] == 2
+    assert [(a["run_id"], a["ts"][11:16]) for a in van["appearances"]] == [(first, "09:00"), (second, "15:00")]

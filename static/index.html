@@ -142,6 +142,11 @@ const COMMANDS = { hover: 'Hover', track: 'Track', capture_plate: 'Capture plate
 const OBJECT_ICONS = { person: 'user', car: 'car', truck: 'truck', van: 'bus', animal: 'paw-print', package: 'package', other: 'box' };
 const MAX_UPLOAD = 50 * 1024 * 1024;
 
+const BOX_COLORS = { alerted: '#fb7185', person: '#fbbf24', other: '#34d399' };  // rose, amber, emerald 400
+const durationText = seconds => {
+  const s = Math.round(seconds || 0);
+  return s < 60 ? `${s} s` : `${Math.floor(s / 60)} m ${s % 60} s`;
+};
 const actionText = action =>
   `${COMMANDS[action.command] || action.command} ${Math.round(action.altitude_m)} m, ${action.spotlight ? 'spotlight on' : 'no spotlight'}`;
 // Report text can come from a vision model reading uploaded images: keep it from becoming markup.
@@ -200,6 +205,8 @@ function commandCenter() {
   let toastTimer = null;
   let flashTimer = null;
   let policySeq = 0;        // drops a policy read that a later save has overtaken
+  let detailSeq = 0;        // drops a frame detail that a later frame change has overtaken
+  let imageObserver = null; // keeps the label tags undistorted as the inspector image resizes
   let fresh = new Set();    // alert ids announced over SSE, pulsed once their card is up to date
   let pulseTimers = {};
 
@@ -217,6 +224,7 @@ function commandCenter() {
     dispatching: {}, stoodDownAt: '', exporting: false,
     messages: [], question: '', asking: false,
     inspectorId: null, showBoxes: true, highlightId: null,
+    frameDetail: null, detailError: '', imageSize: { w: 0, h: 0 }, imageFrameId: null,
     drawer: null, showLog: false,
     upload: { files: [], startAt: '', zone: 'Main Gate', progress: 0, busy: false, error: '', drag: false },
 
@@ -397,6 +405,7 @@ function commandCenter() {
       Object.assign(this, {
         run: null, frames: [], allFrames: [], live: {}, latest: null, heading: 0, trail: [], alerts: [],
         messages: [], question: '', asking: false, inspectorId: null, highlightId: null,
+        frameDetail: null, detailError: '', imageFrameId: null,
         severity: 'all', showLog: false, searching: false, skipping: false, pulsing: {},
         acking: {}, dispatching: {}, stoodDownAt: '', exporting: false,
         filters: { q: '', object: '', zone: '', from: '', to: '' },
@@ -489,6 +498,7 @@ function commandCenter() {
         this.allFrames = frames.frames;
         this.alerts = alerts.alerts;
         this.pulse();
+        if (this.inspectorId !== null) this.loadDetail();  // the entity trail grows with the patrol
         if (!this.filtered) this.frames = frames.frames;
         // Free-text queries are not re-run per frame: in live mode each one spends an embedding call.
         else if (!this.filters.q.trim()) this.search();
@@ -760,6 +770,9 @@ function commandCenter() {
 
     openInspector(id) {
       this.inspectorId = id;
+      this.imageFrameId = null;
+      this.frameDetail = null;
+      this.loadDetail();
       this.$nextTick(() => this.$refs.inspectorClose?.focus());
     },
     closeInspector() {
@@ -769,13 +782,103 @@ function commandCenter() {
     },
     get inspected() {
       return this.frames.find(f => f.id === this.inspectorId)
-          || this.allFrames.find(f => f.id === this.inspectorId) || null;
+          || this.allFrames.find(f => f.id === this.inspectorId)
+          || (this.detailShown?.frame) || null;  // an entity seen in an earlier upload of the same day
     },
+    get detailShown() { return this.frameDetail?.frame.id === this.inspectorId ? this.frameDetail : null; },
     get inspectList() { return this.frames.some(f => f.id === this.inspectorId) ? this.frames : this.allFrames; },
     get inspectPosition() { return this.inspectList.findIndex(f => f.id === this.inspectorId); },
     step(delta) {
+      if (this.inspectPosition < 0) return;  // a frame from another run has no neighbours here
       const next = this.inspectList[this.inspectPosition + delta];
-      if (next) this.inspectorId = next.id;
+      if (!next) return;
+      this.inspectorId = next.id;
+      this.loadDetail();
+    },
+
+    async loadDetail() {
+      const mine = token;
+      const seq = ++detailSeq;
+      this.detailError = '';
+      try {
+        const data = await api(`/api/frames/${this.inspectorId}`);
+        if (mine === token && seq === detailSeq) this.frameDetail = data;
+      } catch (error) {
+        if (mine === token && seq === detailSeq) this.detailError = `Could not load frame detail: ${error.message}`;
+      }
+    },
+
+    // A trail chip. A frame outside this run is fetched first, so the modal never goes blank.
+    async jumpTo(id) {
+      const from = this.inspectorId;
+      if (id === from) return;
+      if (this.allFrames.some(f => f.id === id)) {
+        this.inspectorId = id;
+        this.loadDetail();
+        return;
+      }
+      const mine = token;
+      try {
+        const data = await api(`/api/frames/${id}`);
+        if (mine !== token || this.inspectorId !== from) return;  // the operator has moved on
+        detailSeq += 1;
+        this.frameDetail = data;
+        this.inspectorId = id;
+      } catch (error) {
+        if (mine === token) this.toast(`Could not open frame ${id}: ${error.message}`);
+      }
+    },
+
+    duration: durationText,
+
+    watchImage(img) {
+      imageObserver?.disconnect();
+      imageObserver = new ResizeObserver(([entry]) => {
+        this.imageSize = { w: entry.contentRect.width, h: entry.contentRect.height };
+      });
+      imageObserver.observe(img);
+    },
+
+    // SVG content for the overlay. The viewBox is 1000 x 1000 stretched over the image, so strokes
+    // keep their width and each label is counter-scaled back to screen pixels.
+    boxMarkup() {
+      const { w, h } = this.imageSize;
+      // Nothing until the image on screen is the inspected frame's, or boxes would sit on the old one.
+      if (!this.detailShown || this.imageFrameId !== this.inspectorId || !w || !h) return '';
+      const alerted = new Set(this.alerts.map(a => a.entity_id));
+      const unitX = 1000 / w, unitY = 1000 / h;  // viewBox units per screen pixel
+      const placed = [];                         // label rectangles in pixels, so tags do not overlap
+      const TAG_H = 17;
+      return this.detailShown.detections.map(d => {
+        const [x, y, bw, bh] = d.bbox.map(v => v * 1000);
+        const color = alerted.has(d.entity_id) ? BOX_COLORS.alerted
+          : d.type === 'person' ? BOX_COLORS.person : BOX_COLORS.other;
+        const estimated = d.bbox_source === 'synthesized';
+        const ax = Math.min(14 * unitX, bw * .3), ay = Math.min(14 * unitY, bh * .3);
+        const corners = `M${x} ${y + ay}V${y}H${x + ax} M${x + bw - ax} ${y}H${x + bw}V${y + ay}`
+          + ` M${x + bw} ${y + bh - ay}V${y + bh}H${x + bw - ax} M${x + ax} ${y + bh}H${x}V${y + bh - ay}`;
+
+        const text = `${d.entity_label} • ${this.pct(d.confidence)}${estimated ? ' · est.' : ''}`;
+        const tagW = Math.min(w, text.length * 6.6 + 10);
+        const left = Math.max(0, Math.min(x / unitX, w - tagW));
+        const top = y / unitY, bottom = (y + bh) / unitY;
+        const free = t => t >= 0 && t + TAG_H <= h && !placed.some(p =>
+          left < p.left + p.w && p.left < left + tagW && t < p.top + TAG_H && p.top < t + TAG_H);
+        const tagTop = [top - TAG_H - 1, top + 1, bottom + 1, top - 2 * TAG_H - 2, top + TAG_H + 2,
+                        bottom + TAG_H + 2].find(free) ?? Math.max(0, top - TAG_H - 1);
+        placed.push({ left, top: tagTop, w: tagW });
+
+        return `<g data-testid="bbox" data-entity="${Number(d.entity_id)}" data-source="${estimated ? 'synthesized' : 'stored'}">
+          <rect data-testid="bbox-rect" x="${x}" y="${y}" width="${bw}" height="${bh}" fill="${color}" fill-opacity=".06"
+                stroke="${color}" stroke-opacity=".45" stroke-width="1" vector-effect="non-scaling-stroke"
+                stroke-dasharray="${estimated ? '4 4' : 'none'}"/>
+          <path d="${corners}" fill="none" stroke="${color}" stroke-width="2.5" vector-effect="non-scaling-stroke"/>
+          <g data-testid="bbox-label" transform="translate(${left * unitX} ${tagTop * unitY}) scale(${unitX} ${unitY})">
+            <rect width="${tagW}" height="${TAG_H}" rx="3" fill="#06090F" fill-opacity=".88" stroke="${color}"/>
+            <text x="5" y="12" fill="${color}" font-size="11" font-weight="600" textLength="${tagW - 10}"
+                  lengthAdjust="spacingAndGlyphs" font-family="JetBrains Mono, ui-monospace, monospace">${escapeHtml(text)}</text>
+          </g></g>`;
+      }).join('');
     },
     detail(object) {
       const live = this.live[this.inspectorId]?.objects.find(o => o.entity_id === object.entity_id);
@@ -1593,54 +1696,83 @@ function commandCenter() {
 
 <!-- =============================== FRAME INSPECTOR =============================== -->
 <template x-if="inspected">
+  <!-- `inspected?.` throughout: after a refresh, a binding can run once between close and teardown. -->
   <div class="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm p-3 sm:p-6 grid place-items-center" @click.self="closeInspector()">
     <div class="panel w-full max-w-6xl max-h-full flex flex-col rise" role="dialog" aria-modal="true" aria-label="Frame inspector">
-      <div class="flex items-center gap-3 px-4 py-2.5 border-b hair shrink-0">
-        <span class="font-mono text-sm font-semibold" x-text="'Frame #' + number(inspected.id)"></span>
-        <span class="font-mono text-[11px] text-slate-500" x-text="'ID ' + inspected.id"></span>
-        <span class="chip !text-sky-300" x-text="inspected.zone"></span>
-        <span class="font-mono text-[12px] text-slate-400 hidden sm:inline" x-text="day(inspected.ts) + ' ' + clock(inspected.ts)"></span>
-        <label class="ml-auto flex items-center gap-1.5 text-[11px] text-slate-400"><input type="checkbox" x-model="showBoxes" class="accent-sky-400">Boxes</label>
+      <div class="flex items-center gap-2 sm:gap-3 px-3 sm:px-4 py-2.5 border-b hair shrink-0">
+        <span class="font-mono text-sm font-semibold whitespace-nowrap" x-text="'Frame #' + number(inspected?.id)"></span>
+        <span class="font-mono text-[11px] text-slate-500 hidden sm:inline" x-text="'ID ' + inspected?.id"></span>
+        <span class="chip !text-sky-300 min-w-0 truncate" x-text="inspected?.zone"></span>
+        <span class="font-mono text-[12px] text-slate-400 hidden sm:inline" x-text="day(inspected?.ts) + ' ' + clock(inspected?.ts)"></span>
+        <button type="button" @click="showBoxes = !showBoxes" :aria-pressed="showBoxes" data-testid="boxes-toggle"
+                class="chip ml-auto whitespace-nowrap font-mono" :class="showBoxes && 'chip-on'"
+                x-text="showBoxes ? 'Boxes: ON' : 'Boxes: OFF'"></button>
         <button type="button" x-ref="inspectorClose" @click="closeInspector()" aria-label="Close inspector" class="w-7 h-7 p-1.5 rounded-md border hair text-slate-400 hover:text-white"><span class="block w-full h-full" x-icon="'x'"></span></button>
       </div>
       <div class="grid grid-cols-1 lg:grid-cols-3 min-h-0 overflow-y-auto scroll">
         <div class="lg:col-span-2 p-3 flex flex-col gap-3">
           <div class="bg-black rounded-lg grid place-items-center">
-            <div class="relative inline-block">
-              <img :src="inspected.image_url" :alt="inspected.caption || 'Keyframe'" class="block max-w-full max-h-[62vh] rounded-lg">
-              <template x-for="(o, i) in inspected.objects" :key="inspected.id + '-' + i">
-                <div x-show="showBoxes && o.bbox" class="absolute border-2 border-sky-400 rounded-sm pointer-events-none"
-                     :style="o.bbox && `left:${o.bbox[0] * 100}%;top:${o.bbox[1] * 100}%;width:${(o.bbox[2] - o.bbox[0]) * 100}%;height:${(o.bbox[3] - o.bbox[1]) * 100}%`">
-                  <span class="absolute left-0 -top-5 whitespace-nowrap bg-sky-400 text-slate-950 text-[10px] font-semibold px-1 rounded-sm" x-text="o.label + ' ' + pct(o.confidence)"></span>
-                </div>
-              </template>
+            <div class="relative inline-block max-w-full">
+              <img :src="inspected?.image_url" :alt="inspected?.caption || 'Keyframe'" data-testid="inspector-image"
+                   x-init="watchImage($el)" @load="imageFrameId = inspectorId" class="block max-w-full max-h-[62vh] rounded-lg">
+              <svg viewBox="0 0 1000 1000" preserveAspectRatio="none" x-show="showBoxes" x-html="boxMarkup()"
+                   data-testid="bbox-overlay" aria-hidden="true"
+                   class="absolute inset-0 w-full h-full overflow-visible pointer-events-none"></svg>
             </div>
           </div>
-          <p class="text-[13px] text-slate-300" x-text="inspected.caption || 'No caption available.'"></p>
+          <p class="text-[13px] text-slate-300" x-text="inspected?.caption || 'No caption available.'"></p>
           <div class="flex items-center justify-between">
             <button type="button" @click="step(-1)" :disabled="inspectPosition <= 0" class="chip flex items-center gap-1"><span class="w-3 h-3" x-icon="'arrow-left'"></span>Prev</button>
-            <span class="font-mono text-[11px] text-slate-500"><span x-text="inspectPosition + 1"></span> / <span x-text="inspectList.length"></span> · ← → keys</span>
-            <button type="button" @click="step(1)" :disabled="inspectPosition >= inspectList.length - 1" class="chip flex items-center gap-1">Next<span class="w-3 h-3" x-icon="'arrow-right'"></span></button>
+            <span class="font-mono text-[11px] text-slate-500"
+                  x-text="inspectPosition < 0 ? 'Earlier upload' : `${inspectPosition + 1} / ${inspectList.length} · ← → keys`"></span>
+            <button type="button" @click="step(1)" :disabled="inspectPosition < 0 || inspectPosition >= inspectList.length - 1" class="chip flex items-center gap-1">Next<span class="w-3 h-3" x-icon="'arrow-right'"></span></button>
           </div>
         </div>
         <div class="p-3 lg:border-l hair space-y-4">
           <div>
             <h3 class="label">Telemetry snapshot</h3>
-            <template x-if="live[inspected.id]">
+            <template x-if="live[inspected?.id]">
               <dl class="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 text-[12px] font-mono">
-                <dt class="text-slate-500">Latitude</dt><dd class="text-right" x-text="live[inspected.id].telemetry.lat.toFixed(5)"></dd>
-                <dt class="text-slate-500">Longitude</dt><dd class="text-right" x-text="live[inspected.id].telemetry.lon.toFixed(5)"></dd>
-                <dt class="text-slate-500">Altitude</dt><dd class="text-right" x-text="live[inspected.id].telemetry.alt_m.toFixed(1) + ' m'"></dd>
-                <dt class="text-slate-500">Heading</dt><dd class="text-right" x-text="live[inspected.id].telemetry.heading.toFixed(0) + '°'"></dd>
-                <dt class="text-slate-500">Battery</dt><dd class="text-right" x-text="live[inspected.id].telemetry.battery.toFixed(1) + ' %'"></dd>
+                <dt class="text-slate-500">Latitude</dt><dd class="text-right" x-text="live[inspected?.id]?.telemetry.lat.toFixed(5)"></dd>
+                <dt class="text-slate-500">Longitude</dt><dd class="text-right" x-text="live[inspected?.id]?.telemetry.lon.toFixed(5)"></dd>
+                <dt class="text-slate-500">Altitude</dt><dd class="text-right" x-text="live[inspected?.id]?.telemetry.alt_m.toFixed(1) + ' m'"></dd>
+                <dt class="text-slate-500">Heading</dt><dd class="text-right" x-text="live[inspected?.id]?.telemetry.heading.toFixed(0) + '°'"></dd>
+                <dt class="text-slate-500">Battery</dt><dd class="text-right" x-text="live[inspected?.id]?.telemetry.battery.toFixed(1) + ' %'"></dd>
               </dl>
             </template>
-            <p x-show="!live[inspected.id]" class="mt-2 text-[12px] text-slate-500">Telemetry is only available while the server still holds this run's event stream.</p>
+            <p x-show="!live[inspected?.id]" class="mt-2 text-[12px] text-slate-500">Telemetry is only available while the server still holds this run's event stream.</p>
+          </div>
+          <div data-testid="entity-trail">
+            <h3 class="label">Entity Cross-Frame Trail</h3>
+            <p x-show="detailError" class="mt-2 text-[12px] text-rose-400" role="alert" x-text="detailError"></p>
+            <p x-show="!detailError && !detailShown && !frameDetail" class="mt-2 skeleton h-12"></p>
+            <p x-show="detailShown && !detailShown.entity_history.length" class="mt-2 text-[12px] text-slate-500">No tracked entities in this frame.</p>
+            <!-- The previous trail stays up while the next frame's loads, so the panel does not jump. -->
+            <template x-for="e in frameDetail?.entity_history || []" :key="e.entity_id">
+              <div class="mt-2 rounded-lg border hair bg-obsidian/70 p-2.5" data-testid="trail-entity">
+                <div class="text-[12px] font-semibold" x-text="e.entity_label"></div>
+                <div class="text-[11px] font-mono text-slate-500"
+                     x-text="`${e.visit_count} ${e.visit_count === 1 ? 'visit' : 'visits'} · dwell ${duration(e.total_dwell_s)} total`"></div>
+                <div class="mt-1.5 flex flex-wrap items-center gap-1">
+                  <template x-for="(a, n) in e.appearances" :key="a.frame_id">
+                    <span class="flex items-center gap-1">
+                      <span x-show="n" class="text-[11px] text-slate-600" aria-hidden="true">→</span>
+                      <button type="button" class="chip font-mono" data-testid="trail-chip" :data-frame="a.frame_id"
+                              :class="a.frame_ids.includes(inspectorId) && 'chip-on'"
+                              :aria-current="a.frame_ids.includes(inspectorId) ? 'true' : 'false'"
+                              :title="`${a.activity || 'seen'} · dwell ${duration(a.dwell_s)} · ${a.frame_ids.length} frame${a.frame_ids.length === 1 ? '' : 's'}${a.run_id === run?.id ? '' : ' · earlier upload'}`"
+                              @click="jumpTo(a.frame_ids.includes(inspectorId) ? inspectorId : a.frame_id)"
+                              x-text="`${a.ts.slice(11, 16)} • ${a.zone}`"></button>
+                    </span>
+                  </template>
+                </div>
+              </div>
+            </template>
           </div>
           <div>
             <h3 class="label">Entity matches</h3>
-            <p x-show="!inspected.objects.length" class="mt-2 text-[12px] text-slate-500">No entities in this frame.</p>
-            <template x-for="(o, i) in inspected.objects" :key="inspected.id + '-' + i">
+            <p x-show="!inspected?.objects.length" class="mt-2 text-[12px] text-slate-500">No entities in this frame.</p>
+            <template x-for="(o, i) in inspected?.objects || []" :key="inspected?.id + '-' + i">
               <div class="mt-2 rounded-lg border hair bg-obsidian/70 p-2.5 text-[12px]">
                 <div class="flex items-center gap-1.5 font-semibold">
                   <span class="w-3.5 h-3.5 text-sky-400" x-icon="OBJECT_ICONS[o.type] || 'box'"></span><span x-text="o.label"></span>

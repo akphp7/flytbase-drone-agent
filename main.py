@@ -12,7 +12,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Path, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -273,16 +273,16 @@ def get_frames(
             rows = db.search(conn, run_id, q, object_type, zone, from_, to, agent.embed_query)
         except ValueError:
             raise HTTPException(400, "from/to must be HH:MM or ISO 8601") from None
-        frames = []
-        for row in rows:
-            objects = []
-            for d in conn.execute(
-                    "SELECT d.type,e.label,d.entity_id,d.visit_id,d.activity,d.confidence,d.bbox FROM detections d "
-                    "JOIN entities e ON e.id=d.entity_id WHERE d.frame_id=? ORDER BY d.id", (row["id"],)):
-                objects.append({**dict(d), "bbox": json.loads(d["bbox"]) if d["bbox"] else None})
-            frames.append({**{k: row[k] for k in ("id", "run_id", "ts", "zone", "caption", "status")},
-                           "image_url": f"/api/frames/{row['id']}/image", "objects": objects})
-    return {"frames": frames}
+        return {"frames": [db.frame_json(conn, row) for row in rows]}
+
+
+@app.get("/api/frames/{frame_id}")
+def get_frame(frame_id: int = Path(ge=0, le=2**63 - 1)):  # larger ids overflow SQLite
+    with db.connect() as conn:
+        detail = db.frame_detail(conn, frame_id)
+    if detail is None:
+        raise HTTPException(404, "unknown frame")
+    return detail
 
 
 @app.get("/api/frames/{frame_id}/image")

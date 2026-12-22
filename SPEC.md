@@ -224,6 +224,7 @@ requirements.txt
 | GET    | `/api/runs/{id}/events`     | SSE stream                                                                                     |
 | POST   | `/api/runs/{id}/finish`     | Stop pacing and process the remaining frames at once; returns 202                              |
 | GET    | `/api/frames`               | `run_id`, `q`, `object`, `zone`, `from`, `to`                                                  |
+| GET    | `/api/frames/{id}`          | Frame detail: `{frame, detections, entity_history}`                                            |
 | GET    | `/api/frames/{id}/image`    | Keyframe                                                                                       |
 | GET    | `/api/alerts`               | `run_id`, `severity`                                                                           |
 | POST   | `/api/alerts/{id}/ack`      | Acknowledge                                                                                    |
@@ -232,6 +233,12 @@ requirements.txt
 | GET    | `/api/policies`             | `{policy, defaults, bounds, custom}`                                                           |
 | POST   | `/api/policies`             | Partial policy update, or `{"reset": true}`; same response as GET                              |
 
+**Frame detail.** `GET /api/frames/{id}` returns one frame for the inspector; an unknown id returns 404. It has no authentication, like the image endpoint. `GET /api/frames` is unchanged, and its `objects[].bbox` stays as stored, `[x_min, y_min, x_max, y_max]`.
+
+- `frame`: the list's frame object plus `idx`.
+- `detections`: `{id, entity_id, entity_label, type, activity, confidence, bbox, bbox_source}`. Here `bbox` is `[x, y, w, h]`, normalised to 0–1 and inside the image. `bbox_source` is `stored`, or `synthesized` when the stored box is missing or unusable: a repeatable placeholder from the detection's index and type, which does not locate the object.
+- `entity_history`: for each entity in the frame, `{entity_id, entity_label, type, visit_count, total_dwell_s, appearances}`. Totals come from memory's visits. `appearances` is `[{frame_id, run_id, idx, ts, zone, activity, dwell_s, frame_ids}]`, oldest first, across the entity's scope (so it can span a day's uploads). There is one entry per visit and zone: `frame_id`, `ts` and `activity` are its first frame's, `dwell_s` is the dwell gained in it and `frame_ids` are all its frames.
+
 **Simulated dispatch.** `POST /api/alerts/{id}/dispatch` takes an optional body `{"operator": "Autonomous Console"}` (1–80 characters; that name is the default). No flight command is sent. It records the alert's recommended action, acknowledges the alert and returns `{"ok": true, "dispatch": {alert_id, operator, dispatched_at, action, zone, rule, severity}}`, with `dispatched_at` in UTC ISO 8601. An unknown alert returns 404. An alert is dispatched once: a repeat returns the first record. If the alert escalates afterwards, it becomes unacknowledged again but keeps that record. The `dispatch` event is emitted only while the run's stream is active. Records are held in memory, not in the schema, so a restart forgets them while `acknowledged` persists. Every alert in `GET /api/alerts` (and in the ack response) carries `dispatched`, `dispatched_at` (null until dispatched) and `dispatch` (the record, or null).
 
 **Command center.** Each alert card has "Dispatch Drone", which becomes a "Dispatched ✓" badge. The radar card shows a banner for the latest dispatch and rings its zone; "Stand Down" clears the banner in that browser only and keeps the record. "Export Incident Report", enabled whenever a run is loaded, downloads `flytbase-incident-report-{run_id}.md`, built in the browser: run ID and mode, patrol summary, the policy active at export time, a timestamped alert table (severity, zone, dwell and visits, recommended action, dispatch and ack status) and the keyframe log.
@@ -239,6 +246,8 @@ requirements.txt
 **Paced playback.** `pace_ms` (default 0, clamped to 0–3000) applies to replay runs only: that many milliseconds pass between one frame's events and the next, replacing the default replay delay (`REPLAY_DELAY_S`, 0.3 s), which still applies at 0. It is held in memory, not in the schema, so it reads 0 for uploads and once the server no longer holds the run's stream.
 
 `POST /api/policies` applies a valid body as a whole. An unknown key, a wrong type, an out-of-range value or equal curfew times returns 422 and changes nothing. With `reset`, the defaults are restored first and any other keys are then applied.
+
+**Frame inspector.** An SVG overlay draws a corner-bracketed box and a label (`Blue Ford F150 • 96%`) per detection: rose for an entity with an alert in the run, else amber for a person and emerald for anything else. A synthesized box is dashed and labelled `est.`. "Boxes: ON/OFF" hides them. "Entity Cross-Frame Trail" lists each entity's visits and total dwell, with an `HH:MM • Zone` chip per appearance that opens that frame.
 
 **Policy drawer.** A Policies button in the top bar, with an amber dot while the policy differs from the defaults, opens a slide-over with a control per key, "Reset Defaults" and "Save & Re-Run Current Scenario" ("Save Policy" when no scenario is loaded). The architecture drawer shows the active thresholds.
 

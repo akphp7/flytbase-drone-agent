@@ -1,5 +1,7 @@
 """SQLite schema and hybrid (SQL filters + FTS5 + cosine, fused by RRF) frame search."""
 
+import json
+import math
 import os
 import re
 import sqlite3
@@ -337,3 +339,101 @@ def search(conn, run_id, q=None, obj=None, zone=None, from_=None, to=None, embed
     if filters.active:
         ranked += [r["id"] for r in rows if r["id"] not in scores]
     return [by_id[i] for i in ranked]
+
+
+# ---------------------------------------------------------------- frame detail
+
+DWELL_GAP_S = 90  # longest gap between sightings that still counts as dwell
+
+# stand-in (y, width, height) by type, for detections that have no usable box
+PLACEHOLDER_BOXES = {
+    "person": (0.40, 0.10, 0.40), "car": (0.54, 0.22, 0.26), "truck": (0.54, 0.22, 0.26),
+    "van": (0.52, 0.22, 0.30), "animal": (0.68, 0.12, 0.12), "package": (0.68, 0.09, 0.10),
+}
+
+
+def frame_json(conn, row):
+    """A frame as the API lists it. `objects[].bbox` stays as stored: [x_min, y_min, x_max, y_max]."""
+    objects = []
+    for d in conn.execute(
+            "SELECT d.type,e.label,d.entity_id,d.visit_id,d.activity,d.confidence,d.bbox FROM detections d "
+            "JOIN entities e ON e.id=d.entity_id WHERE d.frame_id=? ORDER BY d.id", (row["id"],)):
+        objects.append({**dict(d), "bbox": json.loads(d["bbox"]) if d["bbox"] else None})
+    return {**{k: row[k] for k in ("id", "run_id", "ts", "zone", "caption", "status")},
+            "image_url": f"/api/frames/{row['id']}/image", "objects": objects}
+
+
+def _stored_box(box):
+    """Stored [x_min, y_min, x_max, y_max] as [x, y, w, h] inside 0-1, or None if unusable."""
+    if not (isinstance(box, list) and len(box) == 4
+            and all(isinstance(v, (int, float)) and math.isfinite(v) and -0.05 <= v <= 1.05 for v in box)):
+        return None  # includes pixel or 0-1000 coordinates, which cannot be rescaled safely
+    x1, y1, x2, y2 = (min(1.0, max(0.0, float(v))) for v in box)
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return [round(v, 4) for v in (x1, y1, x2 - x1, y2 - y1)]
+
+
+def _placeholder_box(index, obj_type):
+    """A repeatable [x, y, w, h] from the detection's position in the frame and its type.
+
+    It is not a location: responses mark it `synthesized`.
+    """
+    y, w, h = PLACEHOLDER_BOXES.get(obj_type, (0.50, 0.15, 0.20))
+    x = min(0.04 + (index % 4) * 0.24 + (index // 4) * 0.03, 1.0 - w)
+    return [round(v, 4) for v in (x, y, w, h)]
+
+
+def _appearances(conn, entity_id):
+    """Where an entity was seen, oldest first: one entry per visit and zone, across its scope.
+
+    `dwell_s` is the dwell gained at that entry's frames, so a visit's entries add up to its dwell.
+    """
+    rows = conn.execute(
+        "SELECT d.visit_id,d.activity,f.id,f.run_id,f.idx,f.ts,f.zone FROM detections d "
+        "JOIN frames f ON f.id=d.frame_id WHERE d.entity_id=? ORDER BY julianday(f.ts), f.id, d.id",
+        (entity_id,))
+    entries, visit, zone, previous = [], None, None, None
+    for row in rows:
+        moment = datetime.fromisoformat(row["ts"])
+        same_visit = bool(entries) and row["visit_id"] == visit
+        if not (same_visit and row["zone"] == zone):
+            entries.append({"frame_id": row["id"], "run_id": row["run_id"], "idx": row["idx"], "ts": row["ts"],
+                            "zone": row["zone"], "activity": row["activity"], "dwell_s": 0.0, "frame_ids": []})
+        if same_visit:
+            gap = (moment - previous).total_seconds()
+            entries[-1]["dwell_s"] += gap if gap <= DWELL_GAP_S else 0
+        if row["id"] not in entries[-1]["frame_ids"]:
+            entries[-1]["frame_ids"].append(row["id"])
+        visit, zone, previous = row["visit_id"], row["zone"], moment
+    return entries
+
+
+def frame_detail(conn, frame_id):
+    """{frame, detections, entity_history} for one frame, or None if there is no such frame."""
+    row = conn.execute("SELECT id,run_id,idx,ts,zone,caption,status FROM frames WHERE id=?", (frame_id,)).fetchone()
+    if row is None:
+        return None
+    frame = {**frame_json(conn, row), "idx": row["idx"]}
+
+    detections = []
+    rows = conn.execute(
+        "SELECT d.id,d.entity_id,e.label,d.type,d.activity,d.confidence,d.bbox FROM detections d "
+        "JOIN entities e ON e.id=d.entity_id WHERE d.frame_id=? ORDER BY d.id", (frame_id,))
+    for index, d in enumerate(rows):
+        box = _stored_box(json.loads(d["bbox"])) if d["bbox"] else None
+        detections.append({
+            "id": d["id"], "entity_id": d["entity_id"], "entity_label": d["label"], "type": d["type"],
+            "activity": d["activity"], "confidence": d["confidence"],
+            "bbox": box or _placeholder_box(index, d["type"]),
+            "bbox_source": "stored" if box else "synthesized"})
+
+    history = []
+    for entity_id in dict.fromkeys(d["entity_id"] for d in detections):
+        entity = conn.execute("SELECT label,type FROM entities WHERE id=?", (entity_id,)).fetchone()
+        visits, dwell = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(dwell_s),0) FROM visits WHERE entity_id=?", (entity_id,)).fetchone()
+        history.append({"entity_id": entity_id, "entity_label": entity["label"], "type": entity["type"],
+                        "visit_count": visits, "total_dwell_s": dwell,
+                        "appearances": _appearances(conn, entity_id)})
+    return {"frame": frame, "detections": detections, "entity_history": history}

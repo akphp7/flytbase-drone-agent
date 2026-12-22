@@ -36,7 +36,7 @@ DUPLICATE_DIFF = 3.0  # mean grey-level difference (0-255) below which frames ar
 MAX_WIDTH = 960
 
 VISIT_GAP_S = 600
-DWELL_GAP_S = 90
+DWELL_GAP_S = db.DWELL_GAP_S
 SEVERITY_RANK = {"low": 1, "medium": 2, "high": 3}
 
 QA_MAX_ROWS = 60
