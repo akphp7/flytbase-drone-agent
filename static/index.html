@@ -1,0 +1,1210 @@
+<!doctype html>
+<html lang="en" class="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Drone Security Analyst · Command Center</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M16 2 29 9v14L16 30 3 23V9z' fill='%230D131F' stroke='%2338bdf8' stroke-width='2'/%3E%3Ccircle cx='16' cy='16' r='4' fill='%2334d399'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<script src="https://cdn.tailwindcss.com/3.4.17"></script>
+<script>
+  if (window.tailwind) tailwind.config = {
+    theme: { extend: {
+      colors: { obsidian: '#06090F', panel: '#0D131F' },
+      fontFamily: {
+        sans: ['Inter', 'ui-sans-serif', 'system-ui', 'sans-serif'],
+        mono: ['"JetBrains Mono"', 'ui-monospace', 'SFMono-Regular', 'monospace'],
+      },
+    } },
+  };
+</script>
+<style>
+  :root { --hairline: rgba(148,163,184,.12); }
+  html, body { background: #06090F; color: #e2e8f0; font-family: Inter, system-ui, sans-serif; }
+  [x-cloak] { display: none !important; }
+  .font-mono { font-variant-numeric: tabular-nums; }
+  .panel { background: #0D131F; border: 1px solid var(--hairline); border-radius: 12px;
+           box-shadow: inset 0 1px 0 rgba(255,255,255,.035), 0 8px 24px -16px rgba(0,0,0,.8); }
+  .hair { border-color: var(--hairline); }
+  .label { font-size: 10px; letter-spacing: .14em; text-transform: uppercase; color: #64748b; font-weight: 600; }
+  .chip { border: 1px solid var(--hairline); border-radius: 999px; padding: 2px 10px; font-size: 11px; color: #94a3b8;
+          transition: all .2s; white-space: nowrap; }
+  button.chip:hover { color: #e2e8f0; border-color: rgba(56,189,248,.45); background: rgba(56,189,248,.07); }
+  .chip-on { color: #e0f2fe !important; border-color: rgba(56,189,248,.6) !important; background: rgba(56,189,248,.14) !important; }
+  .field { background: #080d16; border: 1px solid var(--hairline); border-radius: 8px; color: #e2e8f0; font-size: 12px;
+           padding: 6px 10px; transition: all .2s; color-scheme: dark; min-width: 0; }
+  .field:focus { outline: none; border-color: rgba(56,189,248,.6); box-shadow: 0 0 0 3px rgba(56,189,248,.12); }
+  button:focus-visible, a:focus-visible, [tabindex]:focus-visible { outline: 2px solid #38bdf8; outline-offset: 2px; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  .scroll::-webkit-scrollbar { width: 8px; height: 8px; }
+  .scroll::-webkit-scrollbar-thumb { background: rgba(148,163,184,.16); border-radius: 8px; }
+  .scroll { scrollbar-width: thin; scrollbar-color: rgba(148,163,184,.18) transparent; }
+  .skeleton { position: relative; overflow: hidden; background: rgba(148,163,184,.08); border-radius: 6px; }
+  .skeleton::after { content: ""; position: absolute; inset: 0; transform: translateX(-100%);
+    background: linear-gradient(90deg, transparent, rgba(148,163,184,.12), transparent); animation: shimmer 1.3s infinite; }
+  @keyframes shimmer { to { transform: translateX(100%); } }
+  .pulse-ring { animation: ring 1.8s ease-out infinite; }
+  @keyframes ring { 0% { box-shadow: 0 0 0 0 rgba(244,63,94,.55); } 80%, 100% { box-shadow: 0 0 0 7px rgba(244,63,94,0); } }
+  .sweep { transform-origin: 200px 150px; animation: sweep 5s linear infinite; }
+  @keyframes sweep { to { transform: rotate(360deg); } }
+  .glide { transition: transform .6s cubic-bezier(.4,0,.2,1); }
+  .zone-alert { animation: zonepulse 1.6s ease-in-out infinite; }
+  @keyframes zonepulse { 50% { fill-opacity: .06; } }
+  .flash { border-color: #38bdf8 !important; box-shadow: 0 0 0 3px rgba(56,189,248,.35) !important; }
+  .rise { animation: rise .28s ease-out both; }
+  @keyframes rise { from { opacity: 0; transform: translateY(6px); } }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::after { animation: none !important; transition: none !important; }
+  }
+</style>
+<script defer src="https://cdn.jsdelivr.net/npm/lucide@0.469.0/dist/umd/lucide.min.js"></script>
+<script>
+'use strict';
+
+// Plot positions for the radar, from the GPS points in scenarios.json. `dormant` zones have no patrol
+// data: they can only be selected for an upload.
+const ZONES = [
+  { name: 'Main Gate',   lat: 18.52040, lon: 73.85670 },
+  { name: 'Driveway',    lat: 18.52052, lon: 73.85684 },
+  { name: 'Garage',      lat: 18.52061, lon: 73.85690 },
+  { name: 'Front Porch', lat: 18.52066, lon: 73.85702 },
+  { name: 'Back Yard',   lat: 18.52083, lon: 73.85710 },
+  { name: 'Perimeter',   lat: 18.52095, lon: 73.85660, sub: 'NORTH' },
+  { name: 'Loading Bay', lat: 18.52045, lon: 73.85708, dormant: true },
+  { name: 'Garden',      lat: 18.52088, lon: 73.85686, dormant: true },
+];
+const SCENARIO_UI = {
+  f150_repeat:   { label: 'Repeat Ford F150',        short: 'F150',      icon: 'truck' },
+  night_loiter:  { label: 'Midnight Gate Loitering', short: 'Loitering', icon: 'moon-star' },
+  normal_patrol: { label: 'Normal Daytime Patrol',   short: 'Patrol',    icon: 'sun' },
+};
+const SEVERITY = {
+  high:   { hex: '#f43f5e', text: 'text-rose-400',  dot: 'bg-rose-500 pulse-ring', edge: 'border-l-rose-500',  soft: 'bg-rose-500/10 text-rose-300 border-rose-500/30' },
+  medium: { hex: '#fbbf24', text: 'text-amber-400', dot: 'bg-amber-400',           edge: 'border-l-amber-400', soft: 'bg-amber-400/10 text-amber-300 border-amber-400/30' },
+  low:    { hex: '#22d3ee', text: 'text-cyan-400',  dot: 'bg-cyan-400',            edge: 'border-l-cyan-400',  soft: 'bg-cyan-400/10 text-cyan-300 border-cyan-400/30' },
+};
+const RULES = { after_hours: 'After-hours presence', loitering: 'Loitering', repeat_vehicle: 'Repeat vehicle' };
+const COMMANDS = { hover: 'Hover', track: 'Track', capture_plate: 'Capture plate' };
+const OBJECT_ICONS = { person: 'user', car: 'car', truck: 'truck', van: 'bus', animal: 'paw-print', package: 'package', other: 'box' };
+const MAX_UPLOAD = 50 * 1024 * 1024;
+
+const escapeHtml = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const zoneKey = z => String(z || '').toLowerCase().replace(/_/g, ' ').trim();
+const project = (lat, lon) => ({
+  x: Math.min(372, Math.max(28, (lon - 73.85650) / 0.0007 * 400)),
+  y: Math.min(272, Math.max(28, 300 - (lat - 18.52030) / 0.00075 * 300)),
+});
+
+async function api(path, options) {
+  const response = await fetch(path, options);
+  const body = await response.json().catch(() => null);
+  if (!response.ok) {
+    const detail = body && typeof body.detail === 'string' ? body.detail : `request failed (${response.status})`;
+    throw Object.assign(new Error(detail), { status: response.status });
+  }
+  return body;
+}
+
+document.addEventListener('alpine:init', () => {
+  // <span x-icon="'name'"> renders a Lucide icon and stays correct inside x-for and x-if.
+  Alpine.directive('icon', (el, { expression }, { evaluateLater, effect }) => {
+    const read = evaluateLater(expression);
+    effect(() => read(name => {
+      const key = String(name).replace(/(^|-)(\w)/g, (_, __, c) => c.toUpperCase());
+      const node = window.lucide && lucide.icons[key];
+      el.replaceChildren();
+      if (!node) return;
+      const svg = lucide.createElement(node);
+      svg.setAttribute('width', '100%');
+      svg.setAttribute('height', '100%');
+      svg.setAttribute('aria-hidden', 'true');
+      el.appendChild(svg);
+    }));
+  });
+  Alpine.data('commandCenter', commandCenter);
+});
+
+function commandCenter() {
+  let source = null;        // EventSource of the attached run
+  let token = 0;            // bumps on every run switch so late responses are dropped
+  let searchSeq = 0;
+  let refreshTimer = null;
+  let pollTimer = null;
+  let toastTimer = null;
+  let flashTimer = null;
+
+  return {
+    SEVERITY, RULES, COMMANDS, OBJECT_ICONS, SCENARIO_UI,
+    health: null, offline: false,
+    scenarios: [], suggested: [],
+    run: null, launching: null, notice: '',
+    frames: [], allFrames: [], live: {}, latest: null, heading: 0, trail: [],
+    filters: { q: '', object: '', zone: '', from: '', to: '' }, searching: false,
+    alerts: [], severity: 'all', acking: {},
+    messages: [], question: '', asking: false,
+    inspectorId: null, showBoxes: true, highlightId: null,
+    drawer: null, showLog: false,
+    upload: { files: [], startAt: '', zone: 'Main Gate', progress: 0, busy: false, error: '', drag: false },
+
+    async init() {
+      this.upload.startAt = this.nowLocal();
+      this.pollHealth();
+      setInterval(() => this.pollHealth(), 15000);
+      try {
+        const data = await api('/api/scenarios');
+        this.scenarios = data.scenarios;
+        this.suggested = data.suggested_queries;
+      } catch (error) {
+        this.toast(`Could not load scenarios: ${error.message}`);
+      }
+      const saved = /^#run=([0-9a-f]{32})$/.exec(location.hash);
+      if (saved) this.attach(saved[1]);
+    },
+
+    async pollHealth() {
+      try {
+        this.health = await api('/healthz');
+        this.offline = false;
+      } catch {
+        this.offline = true;
+      }
+    },
+
+    toast(message) {
+      this.notice = message;
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => { this.notice = ''; }, 6000);
+    },
+
+    // ---------------------------------------------------------------- run lifecycle
+
+    async launch(scenarioId) {
+      if (this.launching) return;
+      this.launching = scenarioId;
+      try {
+        const form = new FormData();
+        form.append('scenario_id', scenarioId);
+        const started = await api('/api/runs', { method: 'POST', body: form });
+        this.attach(started.run_id, { mode: started.mode, status: started.status, source: scenarioId });
+      } catch (error) {
+        this.toast(`Launch failed: ${error.message}`);
+      } finally {
+        this.launching = null;
+      }
+    },
+
+    reset() {
+      token += 1;
+      source?.close();
+      source = null;
+      clearTimeout(refreshTimer);
+      clearInterval(pollTimer);
+      refreshTimer = pollTimer = null;
+      Object.assign(this, {
+        run: null, frames: [], allFrames: [], live: {}, latest: null, heading: 0, trail: [], alerts: [],
+        messages: [], question: '', asking: false, inspectorId: null, highlightId: null,
+        severity: 'all', showLog: false, searching: false,
+        filters: { q: '', object: '', zone: '', from: '', to: '' },
+      });
+    },
+
+    async attach(id, known = {}) {
+      this.reset();
+      const mine = token;
+      this.run = { id, mode: known.mode || '', status: known.status || 'queued', source: known.source || '',
+                   summary: null, entities: [] };
+      history.replaceState(null, '', `#run=${id}`);
+      try {
+        const run = await api(`/api/runs/${id}`);
+        if (mine !== token) return;
+        this.run = run;
+      } catch (error) {
+        if (mine !== token) return;
+        if (error.status === 404) {
+          this.reset();
+          history.replaceState(null, '', location.pathname);
+          this.toast('That run no longer exists on the server.');
+          return;
+        }
+        this.toast(error.message);
+      }
+      this.connect(id, mine);
+      pollTimer = setInterval(() => this.syncRun(mine), 1500);
+      this.scheduleRefresh(mine);
+    },
+
+    connect(id, mine) {
+      source = new EventSource(`/api/runs/${id}/events`);
+      source.addEventListener('frame', e => { if (mine === token) this.onFrame(JSON.parse(e.data), mine); });
+      source.addEventListener('alert', () => { if (mine === token) this.scheduleRefresh(mine); });
+      source.onerror = () => { if (mine === token) this.syncRun(mine); };  // also fires when the stream ends
+    },
+
+    onFrame(event, mine) {
+      if (this.live[event.frame_id]) return;
+      this.live[event.frame_id] = { ...event.data, ts: event.ts, zone: event.zone };
+      const telemetry = event.data.telemetry;
+      const turn = ((telemetry.heading - this.heading) % 360 + 540) % 360 - 180;
+      this.heading += turn;  // shortest way round, so the arrow never spins backwards
+      this.latest = this.live[event.frame_id];
+      const point = this.position(this.latest);
+      this.trail.push(`${point.x.toFixed(1)},${point.y.toFixed(1)}`);
+      this.scheduleRefresh(mine);
+    },
+
+    async syncRun(mine) {
+      if (mine !== token || !this.run) return;
+      try {
+        const run = await api(`/api/runs/${this.run.id}`);
+        if (mine !== token) return;
+        const finished = run.status === 'done' || run.status === 'failed';
+        const wasRunning = this.running;
+        this.run = run;
+        if (finished) {
+          clearInterval(pollTimer);
+          // Leave an open stream alone until the server ends it, so no late event is lost.
+          if (source && source.readyState !== EventSource.OPEN) source.close();
+          if (wasRunning || !this.allFrames.length) {
+            await this.refresh(mine);
+            if (mine === token && this.filtered) this.search();
+          }
+        }
+      } catch { /* the health LED reports an unreachable backend */ }
+    },
+
+    scheduleRefresh(mine) {
+      if (refreshTimer) return;
+      refreshTimer = setTimeout(() => { refreshTimer = null; this.refresh(mine); }, 180);
+    },
+
+    async refresh(mine) {
+      if (mine !== token || !this.run) return;
+      const id = this.run.id;
+      try {
+        const [frames, alerts] = await Promise.all([
+          api(`/api/frames?run_id=${id}`), api(`/api/alerts?run_id=${id}`)]);
+        if (mine !== token) return;
+        this.allFrames = frames.frames;
+        this.alerts = alerts.alerts;
+        if (!this.filtered) this.frames = frames.frames;
+        // Free-text queries are not re-run per frame: in live mode each one spends an embedding call.
+        else if (!this.filters.q.trim()) this.search();
+      } catch (error) {
+        this.toast(`Refresh failed: ${error.message}`);
+      }
+    },
+
+    get running() { return !!this.run && (this.run.status === 'queued' || this.run.status === 'processing'); },
+    get scenario() { return this.scenarios.find(s => s.id === this.run?.source); },
+    get expected() { return this.run?.mode === 'replay' ? this.scenario?.frame_count || 0 : 0; },
+    get received() { return this.allFrames.length; },
+    scenarioUi(s) { return SCENARIO_UI[s.id] || { label: s.name, short: s.name, icon: 'radio' }; },
+
+    // ---------------------------------------------------------------- search
+
+    get filtered() { return Object.values(this.filters).some(v => v.trim() !== ''); },
+    get zoneOptions() { return [...new Set(this.allFrames.map(f => f.zone))].sort(); },
+
+    async search() {
+      if (!this.run) return;
+      const mine = token;
+      const seq = ++searchSeq;
+      if (!this.filtered) { this.frames = this.allFrames; this.searching = false; return; }
+      const params = new URLSearchParams({ run_id: this.run.id });
+      for (const [key, value] of Object.entries(this.filters)) if (value.trim()) params.set(key, value.trim());
+      this.searching = true;
+      try {
+        const data = await api(`/api/frames?${params}`);
+        if (mine === token && seq === searchSeq) this.frames = data.frames;
+      } catch (error) {
+        if (mine === token && seq === searchSeq) this.toast(`Search failed: ${error.message}`);
+      } finally {
+        if (seq === searchSeq) this.searching = false;
+      }
+    },
+
+    useQuery(q) { this.filters.q = q; this.search(); },
+    toggleObject(type) { this.filters.object = this.filters.object === type ? '' : type; this.search(); },
+    clearFilters() {
+      this.filters = { q: '', object: '', zone: '', from: '', to: '' };
+      searchSeq += 1;
+      this.searching = false;
+      this.frames = this.allFrames;
+    },
+
+    number(frameId) {
+      const i = this.allFrames.findIndex(f => f.id === frameId);
+      return i < 0 ? '–' : String(i + 1).padStart(2, '0');
+    },
+    clock(ts) { return ts ? ts.slice(11, 19) : '--:--:--'; },  // wall time as recorded, never converted
+    day(ts) { return ts ? ts.slice(0, 10) : ''; },
+    pct(value) { return `${Math.round((value || 0) * 100)}%`; },
+
+    // ---------------------------------------------------------------- alerts
+
+    get shownAlerts() {
+      return this.severity === 'all' ? this.alerts : this.alerts.filter(a => a.severity === this.severity);
+    },
+    count(severity) {
+      return severity === 'all' ? this.alerts.length : this.alerts.filter(a => a.severity === severity).length;
+    },
+
+    metrics(alert) {
+      const entity = this.run?.entities?.find(e => e.id === alert.entity_id);
+      if (entity && !this.running) return { visits: entity.visit_count, dwell: entity.dwell_s };
+      const seen = Object.values(this.live).reverse()
+        .flatMap(f => f.objects).find(o => o.entity_id === alert.entity_id);
+      return seen ? { visits: seen.visit_count, dwell: seen.dwell_s } : null;
+    },
+
+    async ack(alert) {
+      this.acking[alert.id] = true;
+      try {
+        const updated = await api(`/api/alerts/${alert.id}/ack`, { method: 'POST' });
+        this.alerts = this.alerts.map(a => a.id === updated.id ? updated : a);
+      } catch (error) {
+        this.toast(`Acknowledge failed: ${error.message}`);
+      } finally {
+        delete this.acking[alert.id];
+      }
+    },
+
+    // ---------------------------------------------------------------- Q&A
+
+    get quickQuestions() {
+      const byScenario = {
+        f150_repeat: ['How many times did the F150 visit?', 'When did the blue truck come?', 'What happened today?'],
+        night_loiter: ['Any alerts at the main gate?', 'Who was at the gate after midnight?', 'What happened today?'],
+        normal_patrol: ['Any suspicious activity?', 'Was a package delivered?', 'What happened today?'],
+      };
+      return byScenario[this.run?.source] || ['What happened today?', 'Any alerts?', 'Which vehicles were seen?'];
+    },
+
+    async ask(text) {
+      const question = (text ?? this.question).trim();
+      if (!question || !this.run || this.asking) return;
+      const mine = token;
+      this.question = '';
+      this.asking = true;
+      this.messages.push({ role: 'user', text: question });
+      this.scrollChat();
+      try {
+        const body = await api('/api/ask', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ run_id: this.run.id, question }),
+        });
+        if (mine !== token) return;
+        this.messages.push({ role: 'agent', text: body.answer, citations: body.citations });
+      } catch (error) {
+        if (mine !== token) return;
+        this.messages.push({ role: 'agent', text: `Could not answer: ${error.message}`, citations: [], failed: true });
+      }
+      this.asking = false;
+      this.scrollChat();
+    },
+
+    scrollChat() {
+      this.$nextTick(() => { const log = document.getElementById('chat'); if (log) log.scrollTop = log.scrollHeight; });
+    },
+
+    citation(id) {
+      const frame = this.allFrames.find(f => f.id === id);
+      return frame ? `${this.clock(frame.ts)} · ${frame.zone}` : 'Frame not loaded';
+    },
+
+    // ---------------------------------------------------------------- inspector
+
+    async openCitation(id) {
+      if (!this.frames.some(f => f.id === id)) this.clearFilters();
+      if (!this.frames.some(f => f.id === id)) return this.toast(`Frame ${id} is not available.`);
+      this.highlight(id);
+      await this.$nextTick();
+      document.getElementById(`frame-card-${id}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      this.openInspector(id);
+    },
+
+    highlight(id) {
+      this.highlightId = id;
+      clearTimeout(flashTimer);
+      flashTimer = setTimeout(() => { if (this.inspectorId === null) this.highlightId = null; }, 3000);
+    },
+
+    openInspector(id) {
+      this.inspectorId = id;
+      this.$nextTick(() => this.$refs.inspectorClose?.focus());
+    },
+    closeInspector() {
+      if (this.inspectorId === null) return;
+      this.highlight(this.inspectorId);
+      this.inspectorId = null;
+    },
+    get inspected() {
+      return this.frames.find(f => f.id === this.inspectorId)
+          || this.allFrames.find(f => f.id === this.inspectorId) || null;
+    },
+    get inspectList() { return this.frames.some(f => f.id === this.inspectorId) ? this.frames : this.allFrames; },
+    get inspectPosition() { return this.inspectList.findIndex(f => f.id === this.inspectorId); },
+    step(delta) {
+      const next = this.inspectList[this.inspectPosition + delta];
+      if (next) this.inspectorId = next.id;
+    },
+    detail(object) {
+      const live = this.live[this.inspectorId]?.objects.find(o => o.entity_id === object.entity_id);
+      const entity = this.run?.entities?.find(e => e.id === object.entity_id);
+      return { live, entity };
+    },
+
+    onKey(event) {
+      if (event.key === 'Escape') {
+        if (this.inspectorId !== null) this.closeInspector();
+        else if (!this.upload.busy) this.drawer = null;
+        return;
+      }
+      if (this.inspectorId === null) return;
+      if (event.key === 'ArrowLeft') { event.preventDefault(); this.step(-1); }
+      if (event.key === 'ArrowRight') { event.preventDefault(); this.step(1); }
+    },
+
+    // ---------------------------------------------------------------- telemetry and radar
+
+    position(frame) {
+      // Upload telemetry is simulated at one point, so place live runs by their selected zone.
+      const zone = this.run?.mode === 'live' && ZONES.find(z => zoneKey(z.name) === zoneKey(frame.zone));
+      return zone ? project(zone.lat, zone.lon) : project(frame.telemetry.lat, frame.telemetry.lon);
+    },
+    get telemetry() { return this.latest?.telemetry || null; },
+    get marker() { return this.latest ? this.position(this.latest) : project(18.52052, 73.85684); },
+    get compass() {
+      if (!this.telemetry) return '';
+      return ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'][Math.round(this.telemetry.heading / 45) % 8];
+    },
+    get batteryTone() {
+      const b = this.telemetry?.battery ?? 0;
+      return b > 50 ? 'bg-emerald-400' : b > 25 ? 'bg-amber-400' : 'bg-rose-500';
+    },
+
+    zoneMarkup() {
+      const worst = {};
+      const rank = { low: 1, medium: 2, high: 3 };
+      for (const a of this.alerts) {
+        const key = zoneKey(a.zone);
+        if (!a.acknowledged && rank[a.severity] > (rank[worst[key]] || 0)) worst[key] = a.severity;
+      }
+      const active = zoneKey(this.latest?.zone);
+      return ZONES.map(z => {
+        const { x, y } = project(z.lat, z.lon);
+        const key = zoneKey(z.name);
+        const alert = worst[key];
+        const on = key === active;
+        const color = alert ? SEVERITY[alert].hex : on ? '#38bdf8' : '#64748b';
+        const fill = alert ? .2 : on ? .16 : .05;
+        const dash = z.dormant && !on && !alert ? 'stroke-dasharray="3 4"' : '';
+        const label = escapeHtml(z.name.toUpperCase()) + (z.sub ? ` · ${z.sub}` : '');
+        return `<g opacity="${z.dormant && !on && !alert ? .5 : 1}">
+          <circle cx="${x}" cy="${y}" r="24" fill="${color}" fill-opacity="${fill}" stroke="${color}"
+                  stroke-opacity="${on || alert ? .95 : .4}" ${dash} class="${alert ? 'zone-alert' : ''}"/>
+          <circle cx="${x}" cy="${y}" r="2" fill="${color}"/>
+          <text x="${x}" y="${y + 36}" text-anchor="middle" fill="${on || alert ? '#e2e8f0' : '#64748b'}"
+                font-size="8.5" letter-spacing=".8" font-family="JetBrains Mono, monospace">${label}</text></g>`;
+      }).join('');
+    },
+
+    // ---------------------------------------------------------------- summary
+
+    get headline() {
+      if (!this.run || this.run.status !== 'done' || !this.allFrames.length) return '';
+      const nouns = { person: ['person', 'people'] };
+      const types = {};
+      for (const e of this.run.entities) types[e.type] = (types[e.type] || 0) + 1;
+      const seen = Object.entries(types)
+        .map(([t, n]) => `${n} ${n === 1 ? t : (nouns[t]?.[1] || `${t}s`)}`).join(', ');
+      const first = this.allFrames[0].ts, last = this.allFrames[this.allFrames.length - 1].ts;
+      const levels = ['high', 'medium', 'low'].filter(s => this.count(s)).map(s => `${this.count(s)} ${s}`);
+      const zones = [...new Set(this.alerts.map(a => a.zone))].join(', ');
+      const alerts = levels.length
+        ? `raised ${levels.join(', ')} severity alert${this.alerts.length === 1 ? '' : 's'} at ${zones}`
+        : 'raised no alerts';
+      return `The patrol from ${first.slice(11, 16)} to ${last.slice(11, 16)} observed ${seen || 'no people, vehicles or objects'} across ${this.allFrames.length} frame${this.allFrames.length === 1 ? '' : 's'} and ${alerts}.`;
+    },
+
+    // ---------------------------------------------------------------- upload
+
+    nowLocal() {
+      const d = new Date();
+      return new Date(d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+    },
+    addFiles(list) {
+      this.upload.error = '';
+      for (const file of list) {
+        if (!/\.(mp4|jpe?g|png)$/i.test(file.name)) { this.upload.error = `Unsupported file type: ${file.name}`; continue; }
+        if (!this.upload.files.some(f => f.name === file.name && f.size === file.size)) this.upload.files.push(file);
+      }
+      if (this.uploadSize > MAX_UPLOAD) this.upload.error = 'Upload is larger than 50 MB.';
+    },
+    removeFile(i) { this.upload.files.splice(i, 1); this.upload.error = this.uploadSize > MAX_UPLOAD ? 'Upload is larger than 50 MB.' : ''; },
+    get uploadSize() { return this.upload.files.reduce((n, f) => n + f.size, 0); },
+    size(bytes) { return bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`; },
+    get canUpload() {
+      return !!this.health?.live_available && this.health.live_calls_left > 0 && this.upload.files.length > 0
+        && this.uploadSize <= MAX_UPLOAD && !!this.upload.startAt && !this.upload.busy;
+    },
+
+    submitUpload() {
+      if (!this.canUpload) return;
+      const form = new FormData();
+      for (const file of this.upload.files) form.append('files[]', file);
+      // Send the wall-clock time with its offset: the night rules read the local hour.
+      const offset = -new Date(this.upload.startAt).getTimezoneOffset();
+      const two = n => String(Math.floor(Math.abs(n))).padStart(2, '0');
+      form.append('start_at', `${this.upload.startAt}:00${offset < 0 ? '-' : '+'}${two(offset / 60)}:${two(offset % 60)}`);
+      form.append('zone', this.upload.zone);
+      Object.assign(this.upload, { busy: true, progress: 0, error: '' });
+      const xhr = new XMLHttpRequest();  // fetch() cannot report upload progress
+      xhr.open('POST', '/api/runs');
+      xhr.upload.onprogress = e => { if (e.lengthComputable) this.upload.progress = Math.round(e.loaded / e.total * 100); };
+      xhr.onerror = () => Object.assign(this.upload, { busy: false, error: 'Network error during upload.' });
+      xhr.onload = () => {
+        let body = null;
+        try { body = JSON.parse(xhr.responseText); } catch { /* non-JSON error page */ }
+        this.upload.busy = false;
+        if (xhr.status !== 202) {
+          this.upload.error = typeof body?.detail === 'string' ? body.detail : `Upload failed (${xhr.status}).`;
+          return;
+        }
+        this.upload.files = [];
+        this.drawer = null;
+        this.attach(body.run_id, { mode: body.mode, status: body.status });
+        this.pollHealth();
+      };
+      xhr.send(form);
+    },
+  };
+}
+</script>
+<script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.14.9/dist/cdn.min.js"></script>
+</head>
+
+<body class="antialiased min-h-screen">
+
+<!-- Shown only until Alpine starts, so a blocked CDN never leaves a blank page. -->
+<div id="boot" style="position:fixed;inset:0;display:grid;place-items:center;color:#64748b;font-size:13px;text-align:center;padding:24px">
+  Loading command center… If this stays, the browser could not load the CDN assets (Tailwind, Alpine, Lucide).
+</div>
+
+<div x-data="commandCenter" x-cloak @keydown.window="onKey($event)" x-init="document.getElementById('boot')?.remove()">
+
+<!-- =============================== TOP COMMAND BAR =============================== -->
+<header class="sticky top-0 z-30 h-14 border-b hair bg-obsidian/90 backdrop-blur flex items-center gap-3 px-3 sm:px-4">
+  <div class="flex items-center gap-2.5 shrink-0">
+    <svg viewBox="0 0 40 40" class="w-8 h-8" role="img" aria-label="Autonomous Security Analyst emblem">
+      <path d="M20 2 36 11v18L20 38 4 29V11z" fill="#0D131F" stroke="#38bdf8" stroke-opacity=".55"/>
+      <g stroke="#94a3b8" stroke-width="1.4" stroke-linecap="round">
+        <path d="M14 14l12 12M26 14 14 26"/>
+      </g>
+      <g fill="none" stroke="#38bdf8" stroke-width="1.4">
+        <circle cx="13" cy="13" r="4"/><circle cx="27" cy="13" r="4"/><circle cx="13" cy="27" r="4"/><circle cx="27" cy="27" r="4"/>
+      </g>
+      <circle cx="20" cy="20" r="3.6" fill="#34d399"/>
+    </svg>
+    <div class="hidden md:block leading-tight">
+      <div class="text-[13px] font-semibold tracking-tight text-slate-100">Drone Security Analyst</div>
+      <div class="label !text-[9px]">FlytBase · Autonomous Ops</div>
+    </div>
+  </div>
+
+  <div class="hidden sm:flex items-center gap-2 shrink-0 border-l hair pl-3" role="status"
+       :title="health ? `Live calls left today: ${health.live_calls_left}` : 'Checking /healthz'">
+    <span class="w-2 h-2 rounded-full" :class="offline ? 'bg-rose-500 pulse-ring' : health ? 'bg-emerald-400 shadow-[0_0_8px_#34d399]' : 'bg-slate-500'"></span>
+    <div class="leading-tight">
+      <div class="text-[11px] font-medium" x-text="offline ? 'Offline' : health ? 'System OK' : 'Checking'"></div>
+      <div class="text-[10px] text-slate-500 font-mono hidden lg:block"
+           x-text="health ? (health.live_available ? 'LIVE AI READY' : 'REPLAY ONLY') : '—'"></div>
+    </div>
+  </div>
+
+  <!-- active run pill -->
+  <div class="hidden lg:flex items-center gap-2 shrink-0 h-9 px-3 rounded-full border hair bg-panel text-[11px] font-mono">
+    <template x-if="!run"><span class="text-slate-500">NO ACTIVE RUN</span></template>
+    <template x-if="run">
+      <div class="flex items-center gap-2">
+        <span class="flex items-center gap-1.5 font-semibold" x-show="run.mode"
+              :class="run.mode === 'live' ? 'text-emerald-400' : 'text-sky-400'">
+          <span class="w-1.5 h-1.5 rounded-full" :class="[run.mode === 'live' ? 'bg-emerald-400' : 'bg-sky-400', running && 'animate-pulse']"></span>
+          <span x-text="run.mode.toUpperCase()"></span>
+        </span>
+        <span class="text-slate-500" x-text="run.id.slice(0, 8)" :title="run.id"></span>
+        <span class="text-slate-300"><span x-text="received"></span><span class="text-slate-600" x-show="expected" x-text="'/' + expected"></span> fr</span>
+        <span class="uppercase" :class="run.status === 'done' ? 'text-emerald-400' : run.status === 'failed' ? 'text-rose-400' : 'text-amber-400'" x-text="run.status"></span>
+      </div>
+    </template>
+  </div>
+
+  <!-- mission launcher -->
+  <nav class="ml-auto flex items-center gap-1.5 min-w-0 overflow-x-auto scroll py-1" aria-label="Mission launcher">
+    <template x-for="s in scenarios" :key="s.id">
+      <button type="button" @click="launch(s.id)" :disabled="launching !== null" :title="scenarioUi(s).label + ' — ' + s.description"
+              class="shrink-0 h-8 flex items-center gap-1.5 px-2.5 rounded-lg border text-[12px] font-medium transition-all duration-200"
+              :class="run?.source === s.id ? 'border-sky-400/60 bg-sky-400/10 text-sky-200' : 'hair bg-panel text-slate-300 hover:border-sky-400/40 hover:text-white'">
+        <span class="w-3.5 h-3.5" :class="launching === s.id && 'animate-spin'" x-icon="launching === s.id ? 'loader-circle' : scenarioUi(s).icon"></span>
+        <span class="hidden min-[1560px]:inline" x-text="scenarioUi(s).label"></span>
+        <span class="min-[1560px]:hidden" x-text="scenarioUi(s).short"></span>
+      </button>
+    </template>
+  </nav>
+  <button type="button" @click="drawer = 'upload'" class="shrink-0 h-8 flex items-center gap-1.5 px-3 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-[12px] font-semibold transition-all duration-200">
+    <span class="w-3.5 h-3.5" x-icon="'upload'"></span><span class="hidden sm:inline">Upload Live Feed</span>
+  </button>
+  <button type="button" @click="drawer = 'arch'" aria-label="Architecture and scale" title="Architecture & scale"
+          class="shrink-0 h-8 w-8 grid place-items-center rounded-lg border hair bg-panel text-slate-400 hover:text-white hover:border-sky-400/40 transition-all duration-200">
+    <span class="w-4 h-4" x-icon="'network'"></span>
+  </button>
+</header>
+
+<main class="grid grid-cols-1 lg:grid-cols-12 gap-3 p-3 lg:h-[calc(100vh-56px)] lg:overflow-hidden">
+
+  <!-- =============================== LEFT: TELEMETRY =============================== -->
+  <section class="lg:col-span-4 flex flex-col gap-3 min-h-0 lg:overflow-y-auto scroll" aria-label="Drone telemetry">
+    <div class="panel p-3 shrink-0">
+      <div class="flex items-center justify-between mb-2">
+        <h2 class="label">Tactical Zone Radar</h2>
+        <span class="text-[10px] font-mono" :class="running ? 'text-emerald-400' : 'text-slate-500'"
+              x-text="running ? '● TRACKING' : latest ? 'LAST KNOWN' : 'STANDBY'"></span>
+      </div>
+      <svg viewBox="0 0 400 300" class="w-full rounded-lg bg-[#080d16]" role="img"
+           :aria-label="latest ? `Drone at ${latest.zone}` : 'Drone radar, standing by'">
+        <defs>
+          <pattern id="grid" width="25" height="25" patternUnits="userSpaceOnUse">
+            <path d="M25 0H0V25" fill="none" stroke="#94a3b8" stroke-opacity=".07"/>
+          </pattern>
+          <linearGradient id="beam" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0" stop-color="#38bdf8" stop-opacity="0"/><stop offset="1" stop-color="#38bdf8" stop-opacity=".16"/>
+          </linearGradient>
+        </defs>
+        <rect width="400" height="300" fill="url(#grid)"/>
+        <g fill="none" stroke="#38bdf8" stroke-opacity=".1">
+          <circle cx="200" cy="150" r="50"/><circle cx="200" cy="150" r="100"/><circle cx="200" cy="150" r="145"/>
+          <path d="M200 0v300M0 150h400"/>
+        </g>
+        <path class="sweep" d="M200 150 L345 150 A145 145 0 0 0 302.5 47.5 Z" fill="url(#beam)" x-show="running"/>
+        <g x-html="zoneMarkup()"></g>
+        <polyline fill="none" stroke="#38bdf8" stroke-opacity=".55" stroke-width="1.5" stroke-dasharray="4 4" :points="trail.join(' ')"/>
+        <g class="glide" :style="`transform: translate(${marker.x}px, ${marker.y}px)`">
+          <circle :r="telemetry ? 10 + telemetry.alt_m * 0.55 : 18" fill="none" stroke="#34d399" stroke-opacity=".45" stroke-dasharray="2 3"/>
+          <g class="glide" :style="`transform: rotate(${heading}deg)`">
+            <path d="M0 -13 L8 9 L0 4 L-8 9 Z" fill="#34d399" stroke="#06090F" stroke-width="1.5"/>
+          </g>
+        </g>
+        <text x="200" y="12" text-anchor="middle" fill="#64748b" font-size="9" font-family="JetBrains Mono, monospace">N</text>
+        <text x="392" y="293" text-anchor="end" fill="#475569" font-size="8" font-family="JetBrains Mono, monospace"
+              x-text="telemetry ? `ALT RING ${telemetry.alt_m.toFixed(0)} m` : 'AWAITING TELEMETRY'"></text>
+      </svg>
+      <p class="text-[10px] text-slate-500 mt-1.5">Telemetry is simulated. Dashed zones have no patrol data and are upload-only.</p>
+    </div>
+
+    <div class="grid grid-cols-2 gap-2 shrink-0">
+      <div class="panel p-3">
+        <div class="label flex items-center gap-1.5"><span class="w-3 h-3" x-icon="'mountain'"></span>Altitude</div>
+        <div class="mt-1 font-mono text-xl text-slate-100"><span x-text="telemetry ? telemetry.alt_m.toFixed(1) : '—'"></span><span class="text-xs text-slate-500"> m</span></div>
+      </div>
+      <div class="panel p-3">
+        <div class="label flex items-center gap-1.5"><span class="w-3 h-3" x-icon="'compass'"></span>Heading</div>
+        <div class="mt-1 font-mono text-xl text-slate-100"><span x-text="telemetry ? telemetry.heading.toFixed(0).padStart(3, '0') : '—'"></span><span class="text-xs text-slate-500">° <span x-text="compass"></span></span></div>
+      </div>
+      <div class="panel p-3 col-span-2 flex items-center justify-between gap-3">
+        <div class="label flex items-center gap-1.5"><span class="w-3 h-3" x-icon="'locate-fixed'"></span>GPS</div>
+        <div class="font-mono text-sm text-slate-200" x-text="telemetry ? `${telemetry.lat.toFixed(5)}, ${telemetry.lon.toFixed(5)}` : '—.—————, —.—————'"></div>
+      </div>
+      <div class="panel p-3">
+        <div class="label flex items-center gap-1.5"><span class="w-3 h-3" x-icon="'battery-medium'"></span>Battery</div>
+        <div class="mt-1 font-mono text-xl text-slate-100"><span x-text="telemetry ? telemetry.battery.toFixed(1) : '—'"></span><span class="text-xs text-slate-500"> %</span></div>
+        <div class="mt-2 h-1.5 rounded-full bg-slate-700/40 overflow-hidden">
+          <div class="h-full rounded-full transition-all duration-500" :class="batteryTone" :style="`width:${telemetry ? telemetry.battery : 0}%`"></div>
+        </div>
+      </div>
+      <div class="panel p-3">
+        <div class="label flex items-center gap-1.5"><span class="w-3 h-3" x-icon="'map-pin'"></span>Active zone</div>
+        <div class="mt-1 text-base font-semibold text-slate-100 truncate" x-text="latest?.zone || '—'"></div>
+        <div class="font-mono text-[11px] text-slate-500" x-text="latest ? `${day(latest.ts)} ${clock(latest.ts)}` : 'no signal'"></div>
+      </div>
+    </div>
+
+    <div class="rounded-[13px] p-px bg-gradient-to-br from-sky-400/60 via-indigo-500/25 to-emerald-400/50 shrink-0">
+      <div class="rounded-xl bg-panel p-3.5">
+        <div class="flex items-center justify-between gap-2">
+          <h2 class="label flex items-center gap-1.5"><span class="w-3.5 h-3.5 text-sky-400" x-icon="'file-text'"></span>Executive Patrol Summary</h2>
+          <span class="text-[10px] text-slate-500">compiled from run records</span>
+        </div>
+        <div x-show="headline" class="rise">
+          <p class="mt-2 text-[13px] leading-relaxed text-slate-100" x-text="headline"></p>
+          <button type="button" class="mt-2 text-[11px] text-sky-400 hover:text-sky-300" @click="showLog = !showLog"
+                  :aria-expanded="showLog" x-text="showLog ? 'Hide full patrol log' : 'Show full patrol log'"></button>
+          <p x-show="showLog" x-transition class="mt-2 text-[11px] leading-relaxed text-slate-400 font-mono" x-text="run?.summary"></p>
+        </div>
+        <div x-show="running" class="mt-3 space-y-2" aria-label="Summary pending">
+          <div class="skeleton h-3 w-full"></div><div class="skeleton h-3 w-4/5"></div>
+        </div>
+        <p x-show="!run" class="mt-2 text-[12px] text-slate-500">Launch a mission to get a one-sentence patrol summary.</p>
+        <p x-show="run?.status === 'failed'" class="mt-2 text-[12px] text-rose-300">This run failed before a usable summary was produced.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- =============================== CENTER: FRAME INDEX =============================== -->
+  <section class="lg:col-span-5 flex flex-col min-h-0 panel" aria-label="Frame intelligence index">
+    <div class="p-3 border-b hair space-y-2 shrink-0">
+      <div class="flex items-center justify-between">
+        <h2 class="label">Hybrid Frame Intelligence Index</h2>
+        <span class="text-[11px] font-mono text-slate-500" x-show="run">
+          <span class="text-slate-300" x-text="frames.length"></span> / <span x-text="allFrames.length"></span> frames
+        </span>
+      </div>
+      <form class="flex gap-2" @submit.prevent="search()" role="search">
+        <label class="relative flex-1">
+          <span class="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-slate-500" x-icon="'search'"></span>
+          <input type="search" x-model="filters.q" :disabled="!run" maxlength="500" class="field w-full !pl-8 !py-2"
+                 placeholder="Search footage: “blue truck at the gate after 17:00”" aria-label="Search frames"
+                 @input="if (!filters.q) search()">
+        </label>
+        <button type="submit" :disabled="!run" class="px-3 rounded-lg border border-sky-400/40 bg-sky-400/10 text-sky-200 text-xs font-semibold hover:bg-sky-400/20 transition-all duration-200">Search</button>
+      </form>
+      <div class="flex flex-wrap gap-1.5">
+        <template x-for="type in ['person', 'truck', 'car', 'van', 'animal', 'package']" :key="type">
+          <button type="button" class="chip flex items-center gap-1 capitalize" :class="filters.object === type && 'chip-on'"
+                  :disabled="!run" :aria-pressed="filters.object === type" @click="toggleObject(type)">
+            <span class="w-3 h-3" x-icon="OBJECT_ICONS[type]"></span><span x-text="type"></span>
+          </button>
+        </template>
+      </div>
+      <div class="flex flex-wrap items-center gap-2">
+        <select x-model="filters.zone" @change="search()" :disabled="!run" class="field" aria-label="Zone">
+          <option value="">All zones</option>
+          <template x-for="z in zoneOptions" :key="z"><option :value="z" x-text="z"></option></template>
+        </select>
+        <label class="flex items-center gap-1.5 text-[11px] text-slate-500">from
+          <input type="time" x-model="filters.from" @change="search()" :disabled="!run" class="field font-mono"></label>
+        <label class="flex items-center gap-1.5 text-[11px] text-slate-500">to
+          <input type="time" x-model="filters.to" @change="search()" :disabled="!run" class="field font-mono"></label>
+        <button type="button" x-show="filtered" @click="clearFilters()" class="ml-auto text-[11px] text-slate-400 hover:text-white flex items-center gap-1">
+          <span class="w-3 h-3" x-icon="'x'"></span>Clear
+        </button>
+      </div>
+      <div class="flex flex-wrap items-center gap-1.5">
+        <span class="label !text-[9px]">Try</span>
+        <template x-for="q in ['Show all truck events', 'Who loitered at the gate?', 'After-hours activity']" :key="q">
+          <button type="button" class="chip" :class="filters.q === q && 'chip-on'" :disabled="!run" @click="useQuery(q)" x-text="q"></button>
+        </template>
+        <template x-for="q in suggested.filter(s => s !== 'Show all truck events').slice(0, 3)" :key="q">
+          <button type="button" class="chip !border-indigo-400/25" :class="filters.q === q && 'chip-on'" :disabled="!run"
+                  @click="useQuery(q)" title="Semantic query (vector search)" x-text="q"></button>
+        </template>
+      </div>
+    </div>
+
+    <div class="flex-1 min-h-0 lg:overflow-y-auto scroll p-3">
+      <!-- quick start -->
+      <template x-if="!run">
+        <div class="h-full grid place-items-center py-8">
+          <div class="w-full max-w-md text-center">
+            <div class="mx-auto w-12 h-12 rounded-2xl border hair bg-obsidian grid place-items-center text-sky-400"><span class="w-6 h-6" x-icon="'radar'"></span></div>
+            <h3 class="mt-3 text-base font-semibold">No patrol loaded</h3>
+            <p class="mt-1 text-[13px] text-slate-400">Fly a recorded mission to see detections, alerts and cited answers.</p>
+            <div class="mt-4 space-y-2 text-left">
+              <template x-for="s in scenarios" :key="s.id">
+                <button type="button" @click="launch(s.id)" :disabled="launching !== null"
+                        class="w-full flex items-center gap-3 p-3 rounded-xl border hair bg-obsidian/60 hover:border-sky-400/50 hover:bg-sky-400/5 transition-all duration-200">
+                  <span class="w-5 h-5 text-sky-400 shrink-0" x-icon="scenarioUi(s).icon"></span>
+                  <span class="flex-1 min-w-0">
+                    <span class="block text-[13px] font-medium" x-text="scenarioUi(s).label"></span>
+                    <span class="block text-[11px] text-slate-500" x-text="s.description"></span>
+                  </span>
+                  <span class="font-mono text-[11px] text-slate-500 shrink-0" x-text="s.frame_count + ' fr'"></span>
+                </button>
+              </template>
+            </div>
+          </div>
+        </div>
+      </template>
+
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 transition-opacity duration-200" :class="searching && 'opacity-50'" x-show="run">
+        <template x-for="f in frames" :key="f.id">
+          <article :id="'frame-card-' + f.id" tabindex="0" role="button" @click="openInspector(f.id)"
+                   @keydown.enter="openInspector(f.id)" @keydown.space.prevent="openInspector(f.id)"
+                   :aria-label="`Inspect frame at ${clock(f.ts)}, ${f.zone}`"
+                   class="rise group cursor-pointer rounded-xl border hair bg-obsidian/70 overflow-hidden hover:border-sky-400/50 hover:-translate-y-0.5 transition-all duration-200"
+                   :class="highlightId === f.id && 'flash'">
+            <div class="relative aspect-video bg-black">
+              <img :src="f.image_url" :alt="f.caption || 'Keyframe'" loading="lazy" class="w-full h-full object-cover">
+              <span class="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/70 font-mono text-[11px] text-slate-100" x-text="'#' + number(f.id)"></span>
+              <span class="absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded bg-black/70 font-mono text-[11px] text-slate-100" x-text="clock(f.ts)"></span>
+              <span class="absolute bottom-1.5 right-1.5 w-6 h-6 p-1 rounded bg-black/70 text-slate-200 opacity-0 group-hover:opacity-100 transition-all duration-200" x-icon="'expand'"></span>
+            </div>
+            <div class="p-2.5 space-y-1.5">
+              <div class="flex items-center justify-between gap-2">
+                <span class="chip !text-sky-300 !border-sky-400/25" x-text="f.zone"></span>
+                <span class="font-mono text-[10px] text-slate-600" x-text="'ID ' + f.id"></span>
+              </div>
+              <div class="flex flex-wrap gap-1">
+                <template x-for="(o, i) in f.objects" :key="i">
+                  <span class="flex items-center gap-1 rounded-md bg-slate-400/10 px-1.5 py-0.5 text-[11px] text-slate-300">
+                    <span class="w-3 h-3" x-icon="OBJECT_ICONS[o.type] || 'box'"></span>
+                    <span x-text="o.label"></span><span class="font-mono text-emerald-400" x-text="pct(o.confidence)"></span>
+                  </span>
+                </template>
+                <span x-show="!f.objects.length && f.status !== 'failed'" class="text-[11px] text-slate-600">No objects detected</span>
+                <span x-show="f.status === 'failed'" class="text-[11px] text-rose-400">Analysis failed</span>
+              </div>
+              <p class="text-[12px] leading-snug text-slate-400 line-clamp-2" x-text="f.caption || 'No caption available.'"></p>
+            </div>
+          </article>
+        </template>
+
+        <template x-if="running && !filtered">
+          <div class="contents">
+            <template x-for="i in Math.max(1, Math.min(4, (expected || 4) - received))" :key="i">
+              <div class="rounded-xl border hair overflow-hidden" aria-label="Analysing frame">
+                <div class="skeleton aspect-video !rounded-none"></div>
+                <div class="p-2.5 space-y-2"><div class="skeleton h-3 w-1/3"></div><div class="skeleton h-3 w-full"></div><div class="skeleton h-3 w-2/3"></div></div>
+              </div>
+            </template>
+          </div>
+        </template>
+      </div>
+
+      <div x-show="run && !frames.length && !running && !searching" class="py-14 text-center">
+        <div class="mx-auto w-8 h-8 text-slate-600" x-icon="'image-off'"></div>
+        <p class="mt-2 text-sm text-slate-400" x-text="filtered ? 'No frames match these filters.' : 'This run has no frames.'"></p>
+        <button type="button" x-show="filtered" @click="clearFilters()" class="mt-3 chip">Show all frames</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- =============================== RIGHT: ALERTS AND Q&A =============================== -->
+  <div class="lg:col-span-3 flex flex-col gap-3 min-h-0">
+    <section class="panel flex flex-col min-h-0 lg:flex-1 lg:basis-0" aria-label="Alerts and recommended actions">
+      <div class="p-3 border-b hair shrink-0">
+        <div class="flex items-center justify-between">
+          <h2 class="label">Alerts &amp; Actions</h2>
+          <span class="flex items-center gap-1.5 text-[10px] font-mono" :class="running ? 'text-emerald-400' : 'text-slate-500'">
+            <span class="w-1.5 h-1.5 rounded-full" :class="running ? 'bg-emerald-400 animate-pulse' : 'bg-slate-600'"></span>
+            <span x-text="running ? 'STREAMING' : 'IDLE'"></span>
+          </span>
+        </div>
+        <div class="mt-2 grid grid-cols-4 gap-1" role="tablist">
+          <template x-for="s in ['all', 'high', 'medium', 'low']" :key="s">
+            <button type="button" role="tab" :aria-selected="severity === s" @click="severity = s"
+                    class="rounded-md py-1 text-[10px] font-semibold uppercase transition-all duration-200"
+                    :class="severity === s ? 'bg-slate-400/15 text-white' : 'text-slate-500 hover:text-slate-300'">
+              <span :class="s !== 'all' && SEVERITY[s].text" x-text="s === 'medium' ? 'Med' : s"></span>
+              <span class="font-mono" x-text="count(s)"></span>
+            </button>
+          </template>
+        </div>
+      </div>
+      <div class="flex-1 min-h-0 overflow-y-auto scroll p-2.5 space-y-2 max-h-[28rem] lg:max-h-none" aria-live="polite">
+        <template x-for="a in shownAlerts" :key="a.id">
+          <article class="rise rounded-lg border hair border-l-2 bg-obsidian/70 p-2.5 transition-all duration-200"
+                   :class="[SEVERITY[a.severity].edge, a.acknowledged && 'opacity-55']">
+            <div class="flex items-center gap-2">
+              <span class="w-2 h-2 rounded-full shrink-0" :class="a.acknowledged ? 'bg-slate-500' : SEVERITY[a.severity].dot"></span>
+              <span class="text-[10px] font-bold uppercase" :class="SEVERITY[a.severity].text" x-text="a.severity"></span>
+              <span class="text-[10px] rounded border px-1.5 py-px" :class="SEVERITY[a.severity].soft" x-text="RULES[a.rule] || a.rule"></span>
+              <span class="font-mono text-[10px] text-slate-300" x-show="a.occurrences > 1" x-text="'x' + a.occurrences" title="Occurrences"></span>
+              <span class="ml-auto font-mono text-[11px] text-slate-500" x-text="clock(a.ts)"></span>
+            </div>
+            <p class="mt-1.5 text-[12px] leading-snug text-slate-200" x-text="a.message.split(' Recommended:')[0]"></p>
+            <div class="mt-1.5 flex gap-3 text-[10px] font-mono text-slate-500">
+              <span x-text="a.zone"></span>
+              <template x-if="metrics(a)">
+                <span><span x-text="'dwell ' + Math.round(metrics(a).dwell) + ' s'"></span> · <span x-text="'visits ' + metrics(a).visits"></span></span>
+              </template>
+            </div>
+            <div class="mt-2 rounded-md border border-dashed border-sky-400/35 bg-sky-400/5 p-2">
+              <div class="label !text-[9px] !text-sky-400 flex items-center gap-1"><span class="w-3 h-3" x-icon="'crosshair'"></span>Recommended Drone Action</div>
+              <div class="mt-1 text-[12px] font-mono text-sky-100">
+                <span x-text="COMMANDS[a.action.command] || a.action.command"></span>
+                · <span x-text="a.action.altitude_m + ' m'"></span>
+                · <span x-text="a.action.spotlight ? 'spotlight on' : 'no spotlight'"></span>
+              </div>
+              <div class="text-[10px] text-slate-500">Advisory only. No flight command is sent.</div>
+            </div>
+            <div class="mt-2 flex items-center justify-between">
+              <button type="button" class="text-[11px] text-sky-400 hover:text-sky-300 flex items-center gap-1" @click="openCitation(a.frame_id)">
+                <span class="w-3 h-3" x-icon="'image'"></span>View frame
+              </button>
+              <button type="button" @click="ack(a)" :disabled="a.acknowledged || !!acking[a.id]"
+                      class="flex items-center gap-1 rounded-md border hair px-2 py-1 text-[11px] font-medium hover:border-emerald-400/50 hover:text-emerald-300 transition-all duration-200">
+                <span class="w-3 h-3" x-icon="a.acknowledged ? 'check-check' : 'check'"></span>
+                <span x-text="a.acknowledged ? 'Acknowledged' : 'Acknowledge'"></span>
+              </button>
+            </div>
+          </article>
+        </template>
+
+        <template x-if="running && !alerts.length">
+          <div class="space-y-2"><div class="skeleton h-20"></div><div class="skeleton h-20"></div></div>
+        </template>
+        <div x-show="!shownAlerts.length && !(running && !alerts.length)" class="py-8 text-center">
+          <div class="mx-auto w-7 h-7" :class="run && !alerts.length ? 'text-emerald-400' : 'text-slate-600'" x-icon="run && !alerts.length ? 'shield-check' : 'shield'"></div>
+          <p class="mt-2 text-[12px] text-slate-400"
+             x-text="!run ? 'Alerts stream here during a mission.' : alerts.length ? `No ${severity} alerts.` : 'All clear. No rule fired.'"></p>
+          <button type="button" x-show="!run" @click="launch('night_loiter')" class="mt-3 chip">Run the loitering mission</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel flex flex-col min-h-0 lg:flex-1 lg:basis-0" aria-label="Analyst questions and answers">
+      <div class="p-3 border-b hair shrink-0 flex items-center justify-between gap-2">
+        <h2 class="label flex items-center gap-1.5"><span class="w-3.5 h-3.5 text-emerald-400" x-icon="'quote'"></span>Cited Analyst Q&amp;A</h2>
+        <span class="text-[10px] text-slate-500" x-text="health?.live_available ? 'Gemini, citations checked' : 'SQL template answers'"></span>
+      </div>
+      <div id="chat" class="flex-1 min-h-0 overflow-y-auto scroll p-2.5 space-y-2 max-h-[24rem] lg:max-h-none" aria-live="polite">
+        <div x-show="!messages.length" class="text-[12px] text-slate-500">
+          <p x-text="run ? 'Ask about this patrol. Every citation links to the frame it came from.' : 'Launch a mission, then ask the analyst about it.'"></p>
+          <div class="mt-2 flex flex-col items-start gap-1.5" x-show="run">
+            <template x-for="q in quickQuestions" :key="q">
+              <button type="button" class="chip !whitespace-normal text-left" @click="ask(q)" x-text="q"></button>
+            </template>
+          </div>
+        </div>
+        <template x-for="(m, i) in messages" :key="i">
+          <div class="rise" :class="m.role === 'user' ? 'flex justify-end' : ''">
+            <div class="rounded-lg px-2.5 py-2 text-[12px] leading-relaxed max-w-[95%]"
+                 :class="m.role === 'user' ? 'bg-sky-500/15 text-sky-100' : m.failed ? 'bg-rose-500/10 text-rose-200' : 'bg-obsidian/80 border hair text-slate-200'">
+              <p x-text="m.text"></p>
+              <div class="mt-1.5 flex flex-wrap gap-1" x-show="m.citations?.length">
+                <template x-for="id in m.citations || []" :key="id">
+                  <button type="button" @click="openCitation(id)" :title="citation(id)"
+                          class="font-mono text-[10px] rounded border border-emerald-400/35 bg-emerald-400/10 px-1.5 py-0.5 text-emerald-300 hover:bg-emerald-400/20 transition-all duration-200"
+                          x-text="`[Frame #${id}]`"></button>
+                </template>
+              </div>
+            </div>
+          </div>
+        </template>
+        <div x-show="asking" class="space-y-1.5" aria-label="Answer loading"><div class="skeleton h-3 w-4/5"></div><div class="skeleton h-3 w-3/5"></div></div>
+      </div>
+      <div class="p-2.5 border-t hair shrink-0 space-y-2">
+        <div class="flex gap-1.5 overflow-x-auto scroll pb-0.5" x-show="run && messages.length">
+          <template x-for="q in quickQuestions" :key="q">
+            <button type="button" class="chip" :disabled="asking" @click="ask(q)" x-text="q"></button>
+          </template>
+        </div>
+        <form class="flex gap-2" @submit.prevent="ask()">
+          <input type="text" x-model="question" :disabled="!run" maxlength="500" class="field flex-1" placeholder="Ask the analyst…" aria-label="Question">
+          <button type="submit" :disabled="!run || asking || !question.trim()" aria-label="Send question"
+                  class="w-9 grid place-items-center rounded-lg bg-emerald-400 text-slate-950 hover:bg-emerald-300 transition-all duration-200">
+            <span class="w-4 h-4" x-icon="'arrow-up'"></span>
+          </button>
+        </form>
+      </div>
+    </section>
+  </div>
+</main>
+
+<!-- =============================== SLIDE-OVERS =============================== -->
+<div x-show="drawer" x-transition.opacity class="fixed inset-0 z-40 bg-black/65 backdrop-blur-sm" @click="if (!upload.busy) drawer = null"></div>
+
+<aside x-show="drawer === 'upload'" x-transition:enter="transition duration-200" x-transition:enter-start="translate-x-full" x-transition:leave="transition duration-200" x-transition:leave-end="translate-x-full"
+       class="fixed inset-y-0 right-0 z-50 w-full max-w-md bg-panel border-l hair flex flex-col" role="dialog" aria-modal="true" aria-label="Upload live feed">
+  <div class="h-14 px-4 flex items-center justify-between border-b hair shrink-0">
+    <h2 class="text-sm font-semibold flex items-center gap-2"><span class="w-4 h-4 text-emerald-400" x-icon="'radio'"></span>Upload Live Feed</h2>
+    <button type="button" @click="drawer = null" :disabled="upload.busy" aria-label="Close" class="w-6 h-6 p-1 text-slate-400 hover:text-white"><span class="block w-4 h-4" x-icon="'x'"></span></button>
+  </div>
+  <form class="flex-1 overflow-y-auto scroll p-4 space-y-4" @submit.prevent="submitUpload()">
+    <div x-show="health && !health.live_available" class="rounded-lg border border-amber-400/30 bg-amber-400/10 p-3 text-[12px] text-amber-200">
+      Live analysis needs <span class="font-mono">GEMINI_API_KEY</span> on the server. Replay never stands in for an upload, so uploads are disabled. The three scenario missions still work.
+    </div>
+    <div x-show="health?.live_available && health.live_calls_left === 0" class="rounded-lg border border-amber-400/30 bg-amber-400/10 p-3 text-[12px] text-amber-200">
+      The daily live call limit is used up.
+    </div>
+    <label class="block rounded-xl border-2 border-dashed p-6 text-center cursor-pointer transition-all duration-200"
+           :class="upload.drag ? 'border-sky-400 bg-sky-400/10' : 'hair hover:border-sky-400/40'"
+           @dragover.prevent="upload.drag = true" @dragleave.prevent="upload.drag = false"
+           @drop.prevent="upload.drag = false; addFiles($event.dataTransfer.files)">
+      <span class="block mx-auto w-7 h-7 text-sky-400" x-icon="'cloud-upload'"></span>
+      <span class="block mt-2 text-[13px] font-medium">Drop footage here or click to browse</span>
+      <span class="block mt-1 text-[11px] text-slate-500 font-mono">mp4 · jpg · png — 50 MB, 60 s video max</span>
+      <input type="file" class="sr-only" multiple accept=".mp4,.jpg,.jpeg,.png" @change="addFiles($event.target.files); $event.target.value = ''">
+    </label>
+    <ul class="space-y-1" x-show="upload.files.length">
+      <template x-for="(file, i) in upload.files" :key="file.name + file.size">
+        <li class="flex items-center gap-2 rounded-md bg-obsidian/70 border hair px-2.5 py-1.5 text-[12px]">
+          <span class="w-3.5 h-3.5 text-slate-400" x-icon="/\.mp4$/i.test(file.name) ? 'film' : 'image'"></span>
+          <span class="flex-1 truncate" x-text="file.name"></span>
+          <span class="font-mono text-[11px] text-slate-500" x-text="size(file.size)"></span>
+          <button type="button" @click="removeFile(i)" :disabled="upload.busy" :aria-label="'Remove ' + file.name" class="w-3.5 h-3.5 text-slate-500 hover:text-rose-400"><span class="block w-3.5 h-3.5" x-icon="'x'"></span></button>
+        </li>
+      </template>
+    </ul>
+    <div class="grid grid-cols-2 gap-3">
+      <label class="block"><span class="label">Start time (start_at)</span>
+        <input type="datetime-local" x-model="upload.startAt" required class="field w-full mt-1 font-mono"></label>
+      <label class="block"><span class="label">Zone</span>
+        <select x-model="upload.zone" class="field w-full mt-1">
+          <option>Main Gate</option><option>Driveway</option><option>Front Porch</option><option>Garage</option>
+          <option>Back Yard</option><option>Perimeter</option><option>Loading Bay</option><option>Garden</option>
+        </select></label>
+    </div>
+    <p class="text-[11px] text-slate-500">Upload telemetry is simulated. Uploads from this browser share memory for the same day, so a returning vehicle counts as a repeat visit.</p>
+    <div x-show="upload.busy" role="status">
+      <div class="flex justify-between text-[11px] text-slate-400">
+        <span x-text="upload.progress < 100 ? 'Uploading…' : 'Extracting keyframes…'"></span>
+        <span class="font-mono" x-text="upload.progress + '%'"></span>
+      </div>
+      <div class="mt-1 h-1.5 rounded-full bg-slate-700/40 overflow-hidden">
+        <div class="h-full bg-sky-400 transition-all duration-200" :class="upload.progress === 100 && 'animate-pulse'" :style="`width:${upload.progress}%`"></div>
+      </div>
+    </div>
+    <p x-show="upload.error" class="text-[12px] text-rose-400" role="alert" x-text="upload.error"></p>
+    <button type="submit" :disabled="!canUpload" class="w-full rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-sm font-semibold py-2.5 transition-all duration-200">Analyse feed</button>
+  </form>
+</aside>
+
+<aside x-show="drawer === 'arch'" x-transition:enter="transition duration-200" x-transition:enter-start="translate-x-full" x-transition:leave="transition duration-200" x-transition:leave-end="translate-x-full"
+       class="fixed inset-y-0 right-0 z-50 w-full max-w-lg bg-panel border-l hair flex flex-col" role="dialog" aria-modal="true" aria-label="Architecture and scale">
+  <div class="h-14 px-4 flex items-center justify-between border-b hair shrink-0">
+    <h2 class="text-sm font-semibold flex items-center gap-2"><span class="w-4 h-4 text-sky-400" x-icon="'network'"></span>Architecture &amp; Scale</h2>
+    <button type="button" @click="drawer = null" aria-label="Close" class="w-6 h-6 p-1 text-slate-400 hover:text-white"><span class="block w-4 h-4" x-icon="'x'"></span></button>
+  </div>
+  <div class="flex-1 overflow-y-auto scroll p-4 space-y-5">
+    <div>
+      <h3 class="label">Neuro-symbolic pipeline</h3>
+      <p class="mt-1 text-[12px] text-slate-400">The vision model only <span class="text-violet-300">perceives</span>. Deterministic code <span class="text-emerald-300">counts, measures and alerts</span>.</p>
+      <ol class="mt-3 text-[12px]">
+        <template x-for="(step, i) in [
+          ['src', 'Source', 'Scenario, or mp4 / jpg / png upload'],
+          ['code', 'Keyframes + telemetry', 'OpenCV, max 24 frames, fused by timestamp'],
+          ['neural', 'Perception (VLM)', 'gemini-2.5-flash, JSON output, 4 frames per call. Scenarios replay recorded outputs'],
+          ['code', 'Temporal memory', 'Match by plate, else type + colour + make/model'],
+          ['code', 'Alert + action engine', 'Rules below; recommendations only'],
+          ['code', 'SQLite index', 'FTS5 + 768-d vectors (gemini-embedding-001), rank fusion'],
+          ['neural', 'Search + cited Q&A', 'Sees retrieved rows only; outside citations are rejected'],
+          ['src', 'Command center', 'Frames and alerts over SSE']]" :key="i">
+          <li>
+            <div x-show="i" class="h-3 w-px bg-slate-600 ml-6"></div>
+            <div class="rounded-lg border px-3 py-2"
+                 :class="step[0] === 'neural' ? 'border-violet-400/40 bg-violet-400/10' : step[0] === 'code' ? 'border-emerald-400/30 bg-emerald-400/5' : 'hair bg-obsidian/60'">
+              <div class="font-semibold" x-text="step[1]"></div>
+              <div class="text-[11px] text-slate-400" x-text="step[2]"></div>
+            </div>
+          </li>
+        </template>
+      </ol>
+    </div>
+    <div>
+      <h3 class="label">Active rule thresholds</h3>
+      <table class="mt-2 w-full text-[12px]">
+        <thead class="text-left text-slate-500"><tr><th class="py-1 font-medium">Rule</th><th class="font-medium">Trigger</th><th class="font-medium">Severity</th><th class="font-medium">Action</th></tr></thead>
+        <tbody class="divide-y divide-slate-400/10">
+          <tr><td class="py-1.5">After-hours</td><td class="font-mono text-[11px]">person/vehicle 22:00–05:00</td><td class="text-amber-400">medium</td><td>Hover 25 m, track</td></tr>
+          <tr><td class="py-1.5">Loitering</td><td class="font-mono text-[11px]">≥ 60 s night · ≥ 300 s day</td><td class="text-rose-400">high</td><td>Hover 15 m, spotlight</td></tr>
+          <tr><td class="py-1.5">Repeat vehicle</td><td class="font-mono text-[11px]">2nd visit that day</td><td class="text-cyan-400">low</td><td>Capture plate</td></tr>
+        </tbody>
+      </table>
+      <p class="mt-2 text-[11px] text-slate-500 font-mono">Dedup entity+zone 10 min · new visit after 10 min gap · dwell counts gaps ≤ 90 s</p>
+    </div>
+    <div>
+      <h3 class="label">Scale path to 500+ docked drones <span class="ml-1 normal-case tracking-normal text-amber-400">proposed, not built</span></h3>
+      <p class="mt-1 text-[11px] text-slate-500">Today: one FastAPI worker, SQLite, NumPy cosine, in-memory SSE.</p>
+      <ul class="mt-2 space-y-2 text-[12px] text-slate-300">
+        <li class="flex gap-2"><span class="w-4 h-4 shrink-0 text-sky-400" x-icon="'hard-drive'"></span><span><b>Edge:</b> filter keyframes on the dock so only changes cross the network.</span></li>
+        <li class="flex gap-2"><span class="w-4 h-4 shrink-0 text-sky-400" x-icon="'workflow'"></span><span><b>Kafka:</b> ingest partitioned by site, so each site's visits and dwell are processed in order; perception workers scale independently.</span></li>
+        <li class="flex gap-2"><span class="w-4 h-4 shrink-0 text-sky-400" x-icon="'zap'"></span><span><b>Redis:</b> alert cooldowns, live telemetry and SSE fan-out across API instances.</span></li>
+        <li class="flex gap-2"><span class="w-4 h-4 shrink-0 text-sky-400" x-icon="'database'"></span><span><b>Postgres + pgvector:</b> replaces SQLite and in-process cosine search.</span></li>
+      </ul>
+    </div>
+  </div>
+</aside>
+
+<!-- =============================== FRAME INSPECTOR =============================== -->
+<template x-if="inspected">
+  <div class="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm p-3 sm:p-6 grid place-items-center" @click.self="closeInspector()">
+    <div class="panel w-full max-w-6xl max-h-full flex flex-col rise" role="dialog" aria-modal="true" aria-label="Frame inspector">
+      <div class="flex items-center gap-3 px-4 py-2.5 border-b hair shrink-0">
+        <span class="font-mono text-sm font-semibold" x-text="'Frame #' + number(inspected.id)"></span>
+        <span class="font-mono text-[11px] text-slate-500" x-text="'ID ' + inspected.id"></span>
+        <span class="chip !text-sky-300" x-text="inspected.zone"></span>
+        <span class="font-mono text-[12px] text-slate-400 hidden sm:inline" x-text="day(inspected.ts) + ' ' + clock(inspected.ts)"></span>
+        <label class="ml-auto flex items-center gap-1.5 text-[11px] text-slate-400"><input type="checkbox" x-model="showBoxes" class="accent-sky-400">Boxes</label>
+        <button type="button" x-ref="inspectorClose" @click="closeInspector()" aria-label="Close inspector" class="w-7 h-7 p-1.5 rounded-md border hair text-slate-400 hover:text-white"><span class="block w-full h-full" x-icon="'x'"></span></button>
+      </div>
+      <div class="grid grid-cols-1 lg:grid-cols-3 min-h-0 overflow-y-auto scroll">
+        <div class="lg:col-span-2 p-3 flex flex-col gap-3">
+          <div class="bg-black rounded-lg grid place-items-center">
+            <div class="relative inline-block">
+              <img :src="inspected.image_url" :alt="inspected.caption || 'Keyframe'" class="block max-w-full max-h-[62vh] rounded-lg">
+              <template x-for="(o, i) in inspected.objects" :key="inspected.id + '-' + i">
+                <div x-show="showBoxes && o.bbox" class="absolute border-2 border-sky-400 rounded-sm pointer-events-none"
+                     :style="o.bbox && `left:${o.bbox[0] * 100}%;top:${o.bbox[1] * 100}%;width:${(o.bbox[2] - o.bbox[0]) * 100}%;height:${(o.bbox[3] - o.bbox[1]) * 100}%`">
+                  <span class="absolute left-0 -top-5 whitespace-nowrap bg-sky-400 text-slate-950 text-[10px] font-semibold px-1 rounded-sm" x-text="o.label + ' ' + pct(o.confidence)"></span>
+                </div>
+              </template>
+            </div>
+          </div>
+          <p class="text-[13px] text-slate-300" x-text="inspected.caption || 'No caption available.'"></p>
+          <div class="flex items-center justify-between">
+            <button type="button" @click="step(-1)" :disabled="inspectPosition <= 0" class="chip flex items-center gap-1"><span class="w-3 h-3" x-icon="'arrow-left'"></span>Prev</button>
+            <span class="font-mono text-[11px] text-slate-500"><span x-text="inspectPosition + 1"></span> / <span x-text="inspectList.length"></span> · ← → keys</span>
+            <button type="button" @click="step(1)" :disabled="inspectPosition >= inspectList.length - 1" class="chip flex items-center gap-1">Next<span class="w-3 h-3" x-icon="'arrow-right'"></span></button>
+          </div>
+        </div>
+        <div class="p-3 lg:border-l hair space-y-4">
+          <div>
+            <h3 class="label">Telemetry snapshot</h3>
+            <template x-if="live[inspected.id]">
+              <dl class="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 text-[12px] font-mono">
+                <dt class="text-slate-500">Latitude</dt><dd class="text-right" x-text="live[inspected.id].telemetry.lat.toFixed(5)"></dd>
+                <dt class="text-slate-500">Longitude</dt><dd class="text-right" x-text="live[inspected.id].telemetry.lon.toFixed(5)"></dd>
+                <dt class="text-slate-500">Altitude</dt><dd class="text-right" x-text="live[inspected.id].telemetry.alt_m.toFixed(1) + ' m'"></dd>
+                <dt class="text-slate-500">Heading</dt><dd class="text-right" x-text="live[inspected.id].telemetry.heading.toFixed(0) + '°'"></dd>
+                <dt class="text-slate-500">Battery</dt><dd class="text-right" x-text="live[inspected.id].telemetry.battery.toFixed(1) + ' %'"></dd>
+              </dl>
+            </template>
+            <p x-show="!live[inspected.id]" class="mt-2 text-[12px] text-slate-500">Telemetry is only available while the server still holds this run's event stream.</p>
+          </div>
+          <div>
+            <h3 class="label">Entity matches</h3>
+            <p x-show="!inspected.objects.length" class="mt-2 text-[12px] text-slate-500">No entities in this frame.</p>
+            <template x-for="(o, i) in inspected.objects" :key="inspected.id + '-' + i">
+              <div class="mt-2 rounded-lg border hair bg-obsidian/70 p-2.5 text-[12px]">
+                <div class="flex items-center gap-1.5 font-semibold">
+                  <span class="w-3.5 h-3.5 text-sky-400" x-icon="OBJECT_ICONS[o.type] || 'box'"></span><span x-text="o.label"></span>
+                  <span class="ml-auto font-mono text-[11px] text-slate-500" x-text="'entity ' + o.entity_id"></span>
+                </div>
+                <div class="mt-1 text-slate-400" x-text="o.activity"></div>
+                <dl class="mt-1.5 grid grid-cols-2 gap-y-0.5 text-[11px] font-mono">
+                  <dt class="text-slate-500">Detection</dt><dd class="text-right" x-text="pct(o.confidence)"></dd>
+                  <dt class="text-slate-500" x-show="detail(o).live?.match_basis">Match basis</dt>
+                  <dd class="text-right" x-show="detail(o).live?.match_basis" x-text="detail(o).live?.match_basis === 'new' ? 'first sighting' : detail(o).live?.match_basis"></dd>
+                  <dt class="text-slate-500" x-show="detail(o).entity">Identity confidence</dt>
+                  <dd class="text-right" x-show="detail(o).entity" x-text="pct(detail(o).entity?.match_confidence)"></dd>
+                  <dt class="text-slate-500" x-show="detail(o).entity || detail(o).live">Visits (total)</dt>
+                  <dd class="text-right" x-show="detail(o).entity || detail(o).live" x-text="detail(o).entity?.visit_count ?? detail(o).live?.visit_count"></dd>
+                  <dt class="text-slate-500" x-show="detail(o).live">Dwell at this frame</dt>
+                  <dd class="text-right" x-show="detail(o).live" x-text="Math.round(detail(o).live?.dwell_s || 0) + ' s'"></dd>
+                </dl>
+                <div class="mt-1.5 space-y-0.5 text-[10px] font-mono text-slate-500">
+                  <template x-for="(v, n) in detail(o).entity?.visits || []" :key="n">
+                    <div x-text="`visit ${n + 1}: ${clock(v.first_seen)}–${clock(v.last_seen)} · ${v.zone}`"></div>
+                  </template>
+                </div>
+              </div>
+            </template>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<div x-show="notice" x-transition role="alert" class="fixed bottom-4 left-1/2 -translate-x-1/2 z-[60] flex items-center gap-2 rounded-lg border border-rose-500/40 bg-[#1a0f18] px-3 py-2 text-[12px] text-rose-200 shadow-xl">
+  <span class="w-4 h-4" x-icon="'triangle-alert'"></span><span x-text="notice"></span>
+  <button type="button" @click="notice = ''" aria-label="Dismiss" class="ml-2 w-3.5 h-3.5"><span class="block w-3.5 h-3.5" x-icon="'x'"></span></button>
+</div>
+
+</div>
+</body>
+</html>

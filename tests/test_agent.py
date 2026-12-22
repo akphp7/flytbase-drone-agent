@@ -1,0 +1,443 @@
+"""Acceptance tests (SPEC section 5). No API key or network needed.
+
+The end-to-end tests run a real uvicorn server. The live-mode tests run in process with a fake
+google-genai client, so no real Gemini call is ever made.
+"""
+
+import base64
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+
+import cv2
+import httpx
+import jsonschema
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+import agent  # noqa: E402
+import db  # noqa: E402
+import main  # noqa: E402
+
+EVENT_SCHEMA = json.loads(re.search(r"```json\n(.*?)\n```", (ROOT / "SPEC.md").read_text(), re.S).group(1))
+
+
+def read_events(client, run_id):
+    response = client.get(f"/api/runs/{run_id}/events")
+    assert response.status_code == 200
+    events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+    for event in events:
+        jsonschema.validate(event, EVENT_SCHEMA)
+    return events
+
+
+def wait_done(client, run_id):
+    for _ in range(200):
+        run = client.get(f"/api/runs/{run_id}").json()
+        if run["status"] in ("done", "failed"):
+            return run
+        time.sleep(0.05)
+    raise AssertionError("run did not finish")
+
+
+# ------------------------------------------------------------------ end to end
+
+@pytest.fixture(scope="module")
+def server(tmp_path_factory):
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    env = {k: v for k, v in os.environ.items() if k != "GEMINI_API_KEY"}
+    env.update(DRONE_DB=str(tmp_path_factory.mktemp("e2e") / "e2e.db"), REPLAY_DELAY_S="0.02")
+    process = subprocess.Popen(
+        [sys.executable, "-m", "uvicorn", "main:app", "--port", str(port), "--log-level", "warning"],
+        cwd=ROOT, env=env)
+    try:
+        with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=30) as client:
+            for _ in range(100):
+                try:
+                    if client.get("/healthz").status_code == 200:
+                        break
+                except httpx.TransportError:
+                    time.sleep(0.1)
+            yield client
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
+@pytest.fixture(scope="module")
+def runs(server):
+    """Run all three scenarios once, collecting their SSE events."""
+    out = {}
+    for scenario in ("f150_repeat", "night_loiter", "normal_patrol"):
+        response = server.post("/api/runs", data={"scenario_id": scenario})
+        assert response.status_code == 202, response.text
+        assert response.json()["mode"] == "replay"
+        run_id = response.json()["run_id"]
+        events = read_events(server, run_id)
+        out[scenario] = SimpleNamespace(id=run_id, events=events, run=wait_done(server, run_id))
+    return out
+
+
+def frames_of(client, **params):
+    response = client.get("/api/frames", params=params)
+    assert response.status_code == 200, response.text
+    return response.json()["frames"]
+
+
+def alerts_of(client, run_id):
+    return client.get("/api/alerts", params={"run_id": run_id}).json()["alerts"]
+
+
+def ask(client, run_id, question):
+    response = client.post("/api/ask", json={"run_id": run_id, "question": question})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert set(body) == {"answer", "citations"}
+    assert set(body["citations"]) <= {f["id"] for f in frames_of(client, run_id=run_id)}
+    return body
+
+
+def test_health_dashboard_and_scenarios(server):
+    health = server.get("/healthz").json()
+    assert health["status"] == "ok" and health["live_available"] is False
+    assert "Drone Security Analyst" in server.get("/").text
+    listed = server.get("/api/scenarios").json()
+    assert [s["id"] for s in listed["scenarios"]] == ["f150_repeat", "night_loiter", "normal_patrol"]
+
+
+def test_dashboard_is_served_and_matches_the_api(server):
+    response = server.get("/")
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/html")
+    assert response.headers["cache-control"] == "no-cache"
+    assert re.fullmatch(r"[0-9a-f]{32}", server.cookies["session"])
+    page = response.text
+    assert page == (ROOT / "static" / "index.html").read_text(encoding="utf-8")
+    for used in ("/healthz", "/api/scenarios", "/api/runs", "/events", "/api/frames", "/api/alerts", "/ack",
+                 "/api/ask", "addEventListener('frame'", "addEventListener('alert'"):
+        assert used in page, used
+    for scenario in agent.load_scenarios()["scenarios"]:
+        assert scenario["id"] in page
+        for frame in scenario["frames"]:
+            assert f"name: '{frame['zone']}'" in page  # every patrol zone is on the radar
+
+
+def test_precomputed_vectors_are_768d_and_normalized():
+    data = agent.load_scenarios()
+    items = data["suggested_queries"] + [f for s in data["scenarios"] for f in s["frames"]]
+    for item in items:
+        vector = np.frombuffer(base64.b64decode(item["embedding"]), dtype="<f4")
+        assert vector.shape == (768,)
+        assert np.linalg.norm(vector) == pytest.approx(1.0, abs=1e-5)
+
+
+def test_f150_two_visits_one_low_alert(server, runs):
+    run = runs["f150_repeat"]
+    assert run.run["status"] == "done" and run.run["mode"] == "replay"
+    trucks = [e for e in run.run["entities"] if e["type"] == "truck"]
+    assert len(trucks) == 1 and trucks[0]["label"] == "Blue Ford F150"
+    assert [v["first_seen"][11:16] for v in trucks[0]["visits"]] == ["08:12", "17:40"]
+    assert [v["dwell_s"] for v in trucks[0]["visits"]] == [40, 40]
+    [alert] = alerts_of(server, run.id)
+    assert (alert["rule"], alert["severity"], alert["occurrences"]) == ("repeat_vehicle", "low", 3)
+    assert alert["action"]["command"] == "capture_plate"
+    assert "Blue Ford F150 (2 visits: 08:12, 17:40)" in run.run["summary"]
+
+
+def test_loitering_escalates_the_same_alert(server, runs):
+    run = runs["night_loiter"]
+    raised = [e for e in run.events if e["event"] == "alert"]
+    assert [(e["ts"][11:16], e["data"]["severity"]) for e in raised] == [("00:00", "medium"), ("00:01", "high")]
+    assert raised[0]["data"]["alert_id"] == raised[1]["data"]["alert_id"]
+    assert raised[1]["data"]["action"] == {"command": "hover", "zone": "Main Gate",
+                                           "altitude_m": 15, "spotlight": True}
+    [alert] = alerts_of(server, run.id)
+    assert (alert["rule"], alert["severity"], alert["occurrences"]) == ("loitering", "high", 5)
+
+
+def test_normal_patrol_raises_nothing(server, runs):
+    run = runs["normal_patrol"]
+    assert run.run["status"] == "done"
+    assert not [e for e in run.events if e["event"] == "alert"]
+    assert alerts_of(server, run.id) == []
+    assert "No alerts." in run.run["summary"]
+
+
+def test_thumbnails_are_real_images(server, runs):
+    for run in runs.values():
+        for frame in frames_of(server, run_id=run.id):
+            response = server.get(frame["image_url"])
+            assert response.headers["content-type"] == "image/jpeg"
+            image = cv2.imdecode(np.frombuffer(response.content, np.uint8), cv2.IMREAD_COLOR)
+            assert image.shape == (360, 640, 3)
+
+
+def test_show_all_truck_events(server, runs):
+    run = runs["f150_repeat"]
+    everything = frames_of(server, run_id=run.id)
+    expected = {f["id"] for f in everything if any(o["type"] == "truck" for o in f["objects"])}
+    found = frames_of(server, run_id=run.id, q="Show all truck events")
+    assert len(expected) == 6 and len(everything) == 10
+    assert {f["id"] for f in found} == expected
+    assert {f["id"] for f in frames_of(server, run_id=run.id, object="truck")} == expected
+    assert frames_of(server, run_id=runs["normal_patrol"].id, q="Show all truck events") == []
+
+
+def test_time_and_zone_filters(server, runs):
+    run_id = runs["f150_repeat"].id
+    evening = frames_of(server, run_id=run_id, q="truck events after 17:00")
+    assert [f["ts"][11:19] for f in evening] == ["17:40:00", "17:40:20", "17:40:40"]
+    porch = frames_of(server, run_id=run_id, zone="front_porch")
+    assert [f["zone"] for f in porch] == ["Front Porch"]
+    bounded = frames_of(server, run_id=run_id, **{"from": "2026-12-21T08:00:00+00:00", "to": "08:12"})
+    assert [f["ts"][11:19] for f in bounded] == ["08:12:00", "08:12:20", "08:12:40"]
+    assert server.get("/api/frames", params={"run_id": run_id, "from": "yesterday"}).status_code == 400
+
+
+def test_suggested_query_uses_vectors_without_a_key(server, runs):
+    run_id = runs["night_loiter"].id
+    found = frames_of(server, run_id=run_id, q="intruder lurking near the entrance")
+    assert found and all(f["zone"] == "Main Gate" for f in found)
+    assert frames_of(server, run_id=run_id, q="giraffe") == []
+
+
+def test_ask(server, runs):
+    f150 = runs["f150_repeat"].id
+    visits = ask(server, f150, "How many times did the F150 visit?")
+    assert "Blue Ford F150: 2 visits (08:12 at Main Gate, 17:40 at Main Gate)" in visits["answer"]
+    assert len(visits["citations"]) == 2
+    assert "17:40 at Main Gate" in ask(server, f150, "When did the blue truck come?")["answer"]
+    assert ask(server, f150, "Was there a red truck?")["citations"] == []
+    assert ask(server, f150, "What happened today?")["citations"]
+
+    night = ask(server, runs["night_loiter"].id, "Any alerts at the main gate?")
+    assert "[high]" in night["answer"] and len(night["citations"]) == 1
+    assert ask(server, runs["normal_patrol"].id, "Any suspicious activity?") == {
+        "answer": "No alerts match that question.", "citations": []}
+    assert server.post("/api/ask", json={"run_id": "nope", "question": "hi"}).status_code == 404
+
+
+def test_ack_resume_and_errors(server, runs):
+    [alert] = alerts_of(server, runs["f150_repeat"].id)
+    assert server.post(f"/api/alerts/{alert['id']}/ack").json()["acknowledged"] is True
+    assert server.post("/api/alerts/999999/ack").status_code == 404
+    url = f"/api/runs/{runs['f150_repeat'].id}/events"
+    total = len(runs["f150_repeat"].events)
+    assert server.get(url, headers={"Last-Event-ID": str(total)}).status_code == 204
+    assert server.get(url, headers={"Last-Event-ID": str(total - 1)}).text.count("data: ") == 1
+    assert server.post("/api/runs", data={"scenario_id": "nope"}).status_code == 404
+    assert server.post("/api/runs", data={}).status_code == 400
+    upload = server.post("/api/runs", data={"start_at": "2026-12-22T01:00:00Z", "zone": "Main Gate"},
+                         files={"files[]": ("a.jpg", b"x", "image/jpeg")})
+    assert upload.status_code == 503  # replay never stands in for an upload
+
+
+# ------------------------------------------------------- rules and ingestion
+
+def test_rule_thresholds():
+    day, night = datetime(2026, 1, 1, 12), datetime(2026, 1, 1, 23)
+    assert agent.evaluate("person", day, 299, 1) is None
+    assert agent.evaluate("person", day, 300, 1) == ("loitering", "high")
+    assert agent.evaluate("person", night, 59, 1) == ("after_hours", "medium")
+    assert agent.evaluate("car", night, 60, 1) == ("loitering", "high")
+    assert agent.evaluate("car", day, 0, 2) == ("repeat_vehicle", "low")
+    assert agent.evaluate("person", day, 0, 2) is None
+    assert agent.evaluate("animal", night, 600, 1) is None
+    assert agent.evaluate("person", datetime(2026, 1, 1, 5), 0, 1) is None
+
+
+def test_visit_gap_and_dwell(tmp_path, monkeypatch):
+    monkeypatch.setenv("DRONE_DB", str(tmp_path / "v.db"))
+    db.init_db()
+    with db.connect() as conn:
+        entity = conn.execute("INSERT INTO entities(scope,type,label,signature) "
+                              "VALUES('s','car','Car','car|||')").lastrowid
+        seen = [agent.update_visit(conn, entity, "Gate", f"2026-01-01T{t}+00:00")[1:]
+                for t in ("10:00:00", "10:01:30", "10:05:00", "10:15:00", "10:25:01")]
+    # 90 s counts; 210 s and 600 s keep the visit but add no dwell; over 10 min is a new visit
+    assert seen == [(1, 0), (1, 90), (1, 90), (1, 90), (2, 0)]
+
+
+def _video(path, seconds, moving, fps=5):
+    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (160, 90))
+    rng = np.random.default_rng(0)
+    still = np.full((90, 160, 3), 80, np.uint8)
+    for i in range(int(seconds * fps)):
+        if moving and i % fps == 0:
+            still = cv2.resize(rng.integers(0, 255, (9, 16, 3), np.uint8), (160, 90),
+                               interpolation=cv2.INTER_NEAREST)
+        writer.write(still)
+    writer.release()
+    return path.read_bytes()
+
+
+def test_keyframes(tmp_path):
+    still = agent.extract_keyframes([("still.mp4", _video(tmp_path / "s.mp4", 25, False))])
+    assert [t for t, _ in still] == [0.0, 10.0, 20.0]  # duplicates dropped, heartbeat kept
+    busy = agent.extract_keyframes([("busy.mp4", _video(tmp_path / "b.mp4", 40, True))])
+    assert len(busy) == agent.MAX_KEYFRAMES
+    times = [t for t, _ in busy]
+    assert times == sorted(times) and all(b - a <= agent.HEARTBEAT_S for a, b in zip(times, times[1:]))
+    for files, status in (([("long.mp4", _video(tmp_path / "l.mp4", 62, False))], 413),
+                          ([("x.txt", b"hello")], 415), ([("x.png", b"not an image")], 415)):
+        with pytest.raises(agent.MediaError) as error:
+            agent.extract_keyframes(files)
+        assert error.value.status == status
+
+
+# ------------------------------------------------- live mode with a fake client
+
+class FakeGemini:
+    def __init__(self):
+        self.vision_calls = 0
+        self.vision_fails = False
+        self.citations = []
+        self.models = self
+
+    def generate_content(self, model, contents, config):
+        assert model == "gemini-2.5-flash"
+        if config.response_schema is agent.QAAnswer:
+            return SimpleNamespace(text=json.dumps({"answer": "model answer", "citations": self.citations}))
+        self.vision_calls += 1
+        if self.vision_fails:
+            raise TimeoutError("boom")
+        count = sum(isinstance(c, str) and c.startswith("Frame index") for c in contents)
+        van = {"type": "van", "color": "white", "make_model": "Ford Transit", "plate": "",
+               "activity": "parked", "confidence": 0.9, "bbox": [0.1, 0.1, 0.5, 0.5]}
+        return SimpleNamespace(text=json.dumps(
+            {"frames": [{"index": i, "caption": "A white van is parked.", "objects": [van]} for i in range(count)]}))
+
+    def embed_content(self, model, contents, config):
+        assert model == "gemini-embedding-001" and config.output_dimensionality == 768
+        raise RuntimeError("404 model not found")  # what a retired model does
+
+
+@pytest.fixture
+def live(tmp_path, monkeypatch):
+    fake = FakeGemini()
+    monkeypatch.setenv("DRONE_DB", str(tmp_path / "live.db"))
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key-not-real")
+    monkeypatch.setattr(agent, "_client", lambda: fake)
+    monkeypatch.setitem(agent._quota, "day", None)
+    with TestClient(main.app) as client:
+        yield client, fake
+
+
+def _upload(client, images=2, start="2026-12-22T14:00:00+05:30"):
+    ok, png = cv2.imencode(".png", np.full((90, 160, 3), 100, np.uint8))
+    files = [("files[]", (f"{i}.png", png.tobytes(), "image/png")) for i in range(images)]
+    response = client.post("/api/runs", data={"start_at": start, "zone": "main_gate"}, files=files)
+    assert response.status_code == 202, response.text
+    assert response.json()["mode"] == "live"
+    return response.json()["run_id"]
+
+
+def test_live_upload_and_citation_checks(live):
+    client, fake = live
+    run_id = _upload(client)
+    events = read_events(client, run_id)
+    assert wait_done(client, run_id)["status"] == "done"
+    assert [e["zone"] for e in events] == ["Main Gate", "Main Gate"]
+    frames = frames_of(client, run_id=run_id, q="white van parked")  # embeddings down: FTS5 still works
+    assert len(frames) == 2
+    assert client.get("/api/frames").json()["frames"] == []  # uploads are listed only by run id
+
+    fake.citations = [frames[0]["id"], 987654]
+    assert ask(client, run_id, "What did you see?") == {"answer": "model answer", "citations": [frames[0]["id"]]}
+    fake.citations = [987654]  # nothing verifiable: the model answer is rejected
+    assert ask(client, run_id, "What did you see?")["answer"] != "model answer"
+
+
+def test_uploads_share_memory_for_the_day(live):
+    client, _ = live
+    first = _upload(client, start="2026-12-22T09:00:00+05:30")
+    wait_done(client, first)
+    second = _upload(client, start="2026-12-22T15:00:00+05:30")
+    [van] = wait_done(client, second)["entities"]
+    assert van["visit_count"] == 2
+    [alert] = alerts_of(client, second)
+    assert (alert["rule"], alert["severity"]) == ("repeat_vehicle", "low")
+
+
+def test_failed_live_frames_retry_once(live):
+    client, fake = live
+    fake.vision_fails = True
+    run_id = _upload(client)
+    assert wait_done(client, run_id)["status"] == "failed"
+    assert fake.vision_calls == 2
+    assert [f["status"] for f in frames_of(client, run_id=run_id)] == ["failed", "failed"]
+
+
+def test_real_sdk_against_local_stub(monkeypatch):
+    """The real google-genai client, pointed at localhost: checks what we send and parse."""
+    paths, embed_requests = [], []
+    van = {"type": "van", "color": "white", "make_model": "", "plate": "", "activity": "parked",
+           "confidence": 0.9, "bbox": [0, 0, 1, 1]}
+
+    class Stub(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+            paths.append(self.path)
+            if "generateContent" in self.path:
+                assert body["generationConfig"]["responseMimeType"] == "application/json"
+                text = json.dumps({"frames": [{"index": 0, "caption": "A van.", "objects": [van]}]})
+                reply = {"candidates": [{"content": {"parts": [{"text": text}], "role": "model"}}]}
+            else:
+                embed_requests.extend(body["requests"])
+                reply = {"embeddings": [{"values": [2.0] * 768} for _ in body["requests"]]}
+            data = json.dumps(reply).encode()
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    stub = HTTPServer(("127.0.0.1", 0), Stub)
+    threading.Thread(target=stub.serve_forever, daemon=True).start()
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key-not-real")
+    monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", f"http://127.0.0.1:{stub.server_port}")
+    monkeypatch.setitem(agent._quota, "day", None)
+    agent._make_client.cache_clear()
+    try:
+        frame = {"zone": "Gate", "ts": "2026-12-22T00:00:00+00:00", "image": b"\xff\xd8\xff"}
+        [seen] = agent.gemini_perceive([frame], [])
+        assert seen.objects[0].type == "van"
+        vectors = agent.embed_texts(["a", "b"])
+        assert len(vectors) == 2 and np.linalg.norm(vectors[0]) == pytest.approx(1.0, abs=1e-5)
+        assert len(paths) == 2  # no retries were needed
+        assert [(r["model"], r["outputDimensionality"], r["taskType"]) for r in embed_requests] == [
+            ("models/gemini-embedding-001", 768, "RETRIEVAL_DOCUMENT")] * 2
+    finally:
+        agent._make_client.cache_clear()
+        stub.shutdown()
+
+
+def test_daily_cap_and_size_limit(live, monkeypatch):
+    client, _ = live
+    monkeypatch.setattr(main, "MAX_UPLOAD_BYTES", 1000)
+    monkeypatch.setattr(main, "MULTIPART_OVERHEAD", 1000)
+    big = client.post("/api/runs", data={"start_at": "2026-12-22T14:00:00", "zone": "gate"},
+                      files={"files[]": ("big.png", b"0" * 5000, "image/png")})
+    assert big.status_code == 413
+    monkeypatch.setenv("MAX_DAILY_LIVE_CALLS", "0")
+    capped = client.post("/api/runs", data={"start_at": "2026-12-22T14:00:00", "zone": "gate"},
+                         files={"files[]": ("a.png", b"x", "image/png")})
+    assert capped.status_code == 429

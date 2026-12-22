@@ -1,0 +1,217 @@
+# Drone Security Analyst Agent: SPEC
+
+**Value:** a property owner gets immediate alerts and searchable memory of what the docked drone saw.
+
+**Core rule:** the vision model only perceives. Deterministic code counts visits, measures dwell and raises alerts.
+
+## 1. Architecture
+
+```mermaid
+flowchart LR
+  UI["Dark SPA: Alpine + Tailwind CDN"] -->|scenario or upload| API["FastAPI, one worker"]
+  API --> SRC{Source}
+  SRC -->|mp4, jpg, png| CV["OpenCV keyframes, max 24"]
+  SRC -->|scenario| RP["Replay VLM: recorded outputs"]
+  CV --> VLM["gemini-2.5-flash, JSON output"]
+  TEL["Simulated telemetry"] --> FUSE["Fuse by timestamp"]
+  VLM --> FUSE
+  RP --> FUSE
+  FUSE --> MEM["Temporal memory"]
+  MEM -->|known entities| VLM
+  MEM --> RULES["Alert and action engine"]
+  MEM --> DB[("SQLite: FTS5 + vectors")]
+  RULES --> DB
+  RULES -->|SSE| UI
+  DB --> QA["Hybrid search, summary, Q&A"]
+  QA --> UI
+```
+
+**Ingestion.** Sample at 1 fps; drop near-duplicates, but keep one frame every 10 s so dwell stays measurable. Send four frames per call with a digest of known entities. Limits: 50 MB, 60 s. Uploads take a start time and zone; their telemetry is simulated.
+
+**Fallback.** Replay swaps only the VLM; memory, rules and indexing run live. Failed live calls retry once, then mark the frame `failed`. Replay never stands in for an upload. The UI badges each run `LIVE` or `REPLAY`.
+
+**Memory.** Match on plate, else type + color + make/model. Lookalikes can merge, so show match confidence. A gap over 10 min starts a new visit. Dwell adds only gaps up to 90 s, since absence of footage proves nothing. Scope is one replay run, or one browser session per day for uploads.
+
+| Rule                 | Trigger                             | Severity | Drone action          |
+| -------------------- | ----------------------------------- | -------- | --------------------- |
+| After-hours presence | Person or vehicle, 22:00–05:00      | medium   | Hover 25 m, track     |
+| Loitering            | Dwell ≥ 60 s at night, 300 s by day | high     | Hover 15 m, spotlight |
+| Repeat vehicle       | Second visit that day               | low      | Capture plate         |
+
+Deduplicate on entity + zone for 10 min. Repeats increment `occurrences`; higher severity escalates the same alert. Actions are recommendations, never flight commands.
+
+**Search.** Parse object, zone and time into SQL filters, returning every match. Rank remaining text by FTS5 and cosine (NumPy), merged with reciprocal rank fusion. Q&A receives retrieved rows only; the server rejects citations outside them. Without an API key, search uses FTS5 plus precomputed vectors for suggested queries, and answers use SQL templates.
+
+## 2. Schemas
+
+```sql
+PRAGMA journal_mode=WAL;
+CREATE TABLE runs(
+  id TEXT PRIMARY KEY, scope TEXT NOT NULL,
+  mode TEXT NOT NULL CHECK(mode IN('live','replay')),
+  source TEXT NOT NULL, status TEXT NOT NULL, summary TEXT, started_at TEXT NOT NULL);
+CREATE TABLE telemetry(
+  run_id TEXT NOT NULL REFERENCES runs(id), ts TEXT NOT NULL,
+  lat REAL, lon REAL, alt_m REAL, heading REAL, battery REAL, zone TEXT NOT NULL,
+  PRIMARY KEY(run_id,ts));
+CREATE TABLE frames(
+  id INTEGER PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id),
+  idx INTEGER NOT NULL, ts TEXT NOT NULL, zone TEXT NOT NULL,
+  caption TEXT NOT NULL, objects_text TEXT NOT NULL, status TEXT NOT NULL,
+  image BLOB, embedding BLOB, embed_model TEXT, -- 768 float32, L2-normalized
+  UNIQUE(run_id,idx));
+CREATE INDEX frames_time ON frames(run_id,ts,zone);
+CREATE TABLE entities(
+  id INTEGER PRIMARY KEY, scope TEXT NOT NULL, type TEXT NOT NULL,
+  label TEXT NOT NULL, signature TEXT NOT NULL, UNIQUE(scope,signature));
+CREATE TABLE visits(
+  id INTEGER PRIMARY KEY, entity_id INTEGER NOT NULL REFERENCES entities(id),
+  zone TEXT NOT NULL, first_seen TEXT NOT NULL, last_seen TEXT NOT NULL, dwell_s REAL DEFAULT 0);
+CREATE TABLE detections(
+  id INTEGER PRIMARY KEY, frame_id INTEGER NOT NULL REFERENCES frames(id),
+  entity_id INTEGER NOT NULL REFERENCES entities(id), visit_id INTEGER REFERENCES visits(id),
+  type TEXT NOT NULL, activity TEXT, confidence REAL, bbox TEXT);
+CREATE INDEX detections_type ON detections(type,frame_id);
+CREATE TABLE alerts(
+  id INTEGER PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id),
+  frame_id INTEGER NOT NULL REFERENCES frames(id), entity_id INTEGER REFERENCES entities(id),
+  rule TEXT NOT NULL, severity TEXT NOT NULL, zone TEXT NOT NULL, ts TEXT NOT NULL,
+  message TEXT NOT NULL, action TEXT NOT NULL, occurrences INTEGER DEFAULT 1,
+  cooldown_until TEXT NOT NULL, acknowledged INTEGER DEFAULT 0);
+CREATE VIRTUAL TABLE frames_fts USING fts5(
+  caption, objects_text, zone, content='frames', content_rowid='id', tokenize='porter unicode61');
+CREATE TRIGGER frames_ai AFTER INSERT ON frames BEGIN
+  INSERT INTO frames_fts(rowid,caption,objects_text,zone)
+  VALUES(new.id,new.caption,new.objects_text,new.zone);
+END; -- frames are append-only
+```
+
+Embeddings: `gemini-embedding-001`, 768 dimensions, L2-normalized. SSE events follow this JSON Schema:
+
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["event", "run_id", "ts", "zone", "frame_id", "data"],
+  "properties": {
+    "event": { "enum": ["frame", "alert"] },
+    "run_id": { "type": "string" },
+    "frame_id": { "type": "integer" },
+    "ts": { "type": "string", "format": "date-time" },
+    "zone": { "type": "string" },
+    "data": {
+      "oneOf": [{ "$ref": "#/$defs/frame" }, { "$ref": "#/$defs/alert" }]
+    }
+  },
+  "$defs": {
+    "frame": {
+      "type": "object",
+      "required": ["caption", "telemetry", "objects"],
+      "properties": {
+        "caption": { "type": "string" },
+        "telemetry": {
+          "type": "object",
+          "required": ["lat", "lon", "alt_m", "battery"]
+        },
+        "objects": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "type",
+              "label",
+              "entity_id",
+              "activity",
+              "confidence",
+              "visit_count",
+              "dwell_s"
+            ],
+            "properties": {
+              "type": {
+                "enum": [
+                  "person",
+                  "car",
+                  "truck",
+                  "van",
+                  "animal",
+                  "package",
+                  "other"
+                ]
+              },
+              "label": { "type": "string" },
+              "entity_id": { "type": "integer" },
+              "activity": { "type": "string" },
+              "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
+              "bbox": {
+                "type": "array",
+                "items": { "type": "number" },
+                "minItems": 4,
+                "maxItems": 4
+              },
+              "visit_count": { "type": "integer" },
+              "dwell_s": { "type": "number" }
+            }
+          }
+        }
+      }
+    },
+    "alert": {
+      "type": "object",
+      "required": ["alert_id", "rule", "severity", "message", "action"],
+      "properties": {
+        "alert_id": { "type": "integer" },
+        "rule": { "enum": ["after_hours", "loitering", "repeat_vehicle"] },
+        "severity": { "enum": ["low", "medium", "high"] },
+        "message": { "type": "string" },
+        "action": {
+          "type": "object",
+          "required": ["command", "zone", "altitude_m", "spotlight"],
+          "properties": {
+            "command": { "enum": ["hover", "track", "capture_plate"] },
+            "zone": { "type": "string" },
+            "altitude_m": { "type": "number" },
+            "spotlight": { "type": "boolean" }
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+## 3. Files
+
+```text
+main.py              # routes, SSE, limits
+agent.py             # VLM, memory, rules, Q&A
+db.py                # schema, hybrid search
+scenarios.json       # frames, telemetry, recorded outputs, vectors
+static/index.html    # dashboard
+tests/test_agent.py  # acceptance tests
+requirements.txt
+```
+
+## 4. Endpoints
+
+| Method | Path                     | Purpose                                                                   |
+| ------ | ------------------------ | ------------------------------------------------------------------------- |
+| GET    | `/`                      | Dashboard                                                                 |
+| GET    | `/healthz`               | Health, live-mode availability                                            |
+| GET    | `/api/scenarios`         | Built-in scenarios                                                        |
+| POST   | `/api/runs`              | Multipart: `scenario_id`, or `files[]` + `start_at` + `zone`; returns 202 |
+| GET    | `/api/runs/{id}`         | Status, summary, entities                                                 |
+| GET    | `/api/runs/{id}/events`  | SSE stream                                                                |
+| GET    | `/api/frames`            | `run_id`, `q`, `object`, `zone`, `from`, `to`                             |
+| GET    | `/api/frames/{id}/image` | Keyframe                                                                  |
+| GET    | `/api/alerts`            | `run_id`, `severity`                                                      |
+| POST   | `/api/alerts/{id}/ack`   | Acknowledge                                                               |
+| POST   | `/api/ask`               | `{run_id, question}` → `{answer, citations[]}`                            |
+
+## 5. Acceptance and deployment
+
+- F150 at 08:12 and 17:40: two visits, one low alert.
+- Person at main gate from 00:00: medium alert, escalating to high at 00:01.
+- Normal patrol: zero alerts.
+- "Show all truck events": every truck frame, nothing else.
+
+Render: `uvicorn main:app --host 0.0.0.0 --port $PORT`; set `GEMINI_API_KEY`. Free instances sleep after 15 min and lose SQLite; use an always-on instance during review. Cap daily live calls. To scale past one site, move to Postgres with a vector index.
