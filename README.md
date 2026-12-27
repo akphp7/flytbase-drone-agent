@@ -13,6 +13,8 @@ plain, tested code decides what it means and whether anyone should be alerted.
 
 **Live demo:** <https://flytbase-drone-agent-dyh7.onrender.com/>
 
+![Command center after a replayed 24-hour shift: zone radar on the left, searchable frames in the middle, ranked alerts and Q&A on the right](docs/images/command-center.png)
+
 > Telemetry and flight actions are simulated. Drone actions are recommendations, never flight commands.
 
 ## Contents
